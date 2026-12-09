@@ -125,8 +125,11 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   end
 
   # Labels are put last so a stored label always wins over another tag's alias.
+  # Tags stored before `aliases` existed may lack the key.
   defp build_graph_lookup(graph_tags) do
-    aliases = for tag <- graph_tags, label <- tag.aliases, do: {match_key(label), tag.id}
+    aliases =
+      for tag <- graph_tags, label <- Map.get(tag, :aliases, []), do: {match_key(label), tag.id}
+
     labels = Enum.map(graph_tags, &{match_key(&1.label), &1.id})
     Map.new(aliases ++ labels)
   end

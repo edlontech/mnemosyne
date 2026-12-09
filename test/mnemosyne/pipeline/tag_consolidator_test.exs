@@ -258,6 +258,19 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
       assert [%Tag{id: "tag_full", aliases: ["MCP", "M.C.P."]}] = tags(bs)
     end
 
+    test "tolerates stored tags without the aliases field" do
+      stub_match(1)
+
+      bs =
+        backend([
+          Map.delete(tag("tag_john", "John"), :aliases),
+          Map.delete(tag("tag_doe", "John Doe"), :aliases)
+        ])
+
+      assert {:ok, %{merged: 1}, {InMemory, bs}} = consolidate(bs)
+      assert [%Tag{id: "tag_doe", aliases: ["John"]}] = tags(bs)
+    end
+
     test "re-embeds the survivor with its aliases" do
       stub_match(1)
 

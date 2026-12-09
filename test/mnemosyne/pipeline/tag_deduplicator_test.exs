@@ -190,6 +190,15 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
       end
     end
 
+    test "tolerates a stored tag without the aliases field" do
+      stored = Map.delete(make_tag("tag_old", "database"), :aliases)
+
+      assert {:ok, result} =
+               TagDeduplicator.deduplicate(linked_changeset("Database"), backend_with([stored]))
+
+      assert result.links == [{"tag_old", "sem_1", :membership}]
+    end
+
     test "match_key/1" do
       assert TagDeduplicator.match_key("Feature-Flags") == "feature flag"
       assert TagDeduplicator.match_key("  ") == ""

@@ -63,6 +63,8 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     with {:ok, tags, bs} <- backend_mod.get_nodes_by_type([:tag], backend_state),
          {:ok, facts, bs} <- backend_mod.get_nodes_by_type([:semantic], bs),
          {:ok, all_meta, bs} <- backend_mod.get_metadata(Enum.map(tags, & &1.id), bs) do
+      # Tags stored before `aliases` existed may lack the key.
+      tags = Enum.map(tags, &Map.put_new(&1, :aliases, []))
       propositions = Map.new(facts, &{&1.id, &1.proposition})
 
       rewrites =

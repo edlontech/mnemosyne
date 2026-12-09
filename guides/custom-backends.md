@@ -19,7 +19,7 @@ Backend state is initialized once and threaded through callbacks:
 
 A changeset contains `additions`, typed `links` shaped as `{source_id, target_id, edge_type}`, and node `metadata`. Deletion removes the requested graph nodes and their dangling links, but must not remove ingestion records.
 
-`Mnemosyne.Graph.Node.Tag` has an `aliases` field (labels of tags merged into it). A backend that deserializes stored `Tag` structs must default it to `[]` for records written before the field existed, as the built-in DETS persistence does on load.
+`Mnemosyne.Graph.Node.Tag` has an `aliases` field (labels of tags merged into it by tag consolidation). A backend must store it and return it with the Tag, or merged labels stop resolving after a reload. Records written before the field existed should come back with `aliases: []`, as the built-in DETS persistence does on load.
 
 The query callbacks are:
 
