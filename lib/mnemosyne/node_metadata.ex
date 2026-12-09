@@ -53,6 +53,34 @@ defmodule Mnemosyne.NodeMetadata do
     Map.put(survivor, :custom, custom)
   end
 
+  @doc """
+  Folds a removed node's metadata into the surviving node's metadata.
+
+  Counters and rewards are summed, the latest access time and the earliest
+  creation time are kept, and caller maps are combined with `merge_custom/2`.
+  Returns the survivor unchanged when the removed node had no metadata.
+  """
+  @spec merge(t(), t() | nil) :: t()
+  def merge(%__MODULE__{} = survivor, nil), do: survivor
+
+  def merge(%__MODULE__{} = survivor, %__MODULE__{} = removed) do
+    %__MODULE__{
+      survivor
+      | access_count: survivor.access_count + removed.access_count,
+        cumulative_reward: survivor.cumulative_reward + removed.cumulative_reward,
+        reward_count: survivor.reward_count + removed.reward_count,
+        last_accessed_at: latest(survivor.last_accessed_at, removed.last_accessed_at),
+        created_at: earliest(survivor.created_at, removed.created_at)
+    }
+    |> merge_custom(removed)
+  end
+
+  defp latest(nil, b), do: b
+  defp latest(a, nil), do: a
+  defp latest(a, b), do: if(DateTime.compare(a, b) == :gt, do: a, else: b)
+
+  defp earliest(a, b), do: if(DateTime.compare(a, b) == :lt, do: a, else: b)
+
   @doc "Increments access count and updates last accessed timestamp."
   @spec record_access(t()) :: t()
   def record_access(%__MODULE__{} = meta) do

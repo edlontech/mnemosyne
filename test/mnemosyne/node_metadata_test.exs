@@ -79,4 +79,51 @@ defmodule Mnemosyne.NodeMetadataTest do
       assert NodeMetadata.avg_reward(meta) == 2.0
     end
   end
+
+  describe "merge/2" do
+    test "returns the survivor when the removed metadata is nil" do
+      survivor = NodeMetadata.new(access_count: 2)
+      assert NodeMetadata.merge(survivor, nil) == survivor
+    end
+
+    test "sums counters and rewards" do
+      survivor = NodeMetadata.new(access_count: 2, cumulative_reward: 1.5, reward_count: 2)
+      removed = NodeMetadata.new(access_count: 3, cumulative_reward: 0.5, reward_count: 1)
+
+      assert %NodeMetadata{access_count: 5, cumulative_reward: 2.0, reward_count: 3} =
+               NodeMetadata.merge(survivor, removed)
+    end
+
+    test "keeps the latest access time and the earliest creation time" do
+      survivor =
+        NodeMetadata.new(
+          created_at: ~U[2026-02-01 00:00:00Z],
+          last_accessed_at: ~U[2026-03-01 00:00:00Z]
+        )
+
+      removed =
+        NodeMetadata.new(
+          created_at: ~U[2026-01-01 00:00:00Z],
+          last_accessed_at: ~U[2026-04-01 00:00:00Z]
+        )
+
+      merged = NodeMetadata.merge(survivor, removed)
+      assert merged.created_at == ~U[2026-01-01 00:00:00Z]
+      assert merged.last_accessed_at == ~U[2026-04-01 00:00:00Z]
+
+      never_accessed = NodeMetadata.new(created_at: ~U[2026-01-01 00:00:00Z])
+
+      assert NodeMetadata.merge(never_accessed, survivor).last_accessed_at ==
+               ~U[2026-03-01 00:00:00Z]
+    end
+
+    test "survivor custom keys win" do
+      survivor = NodeMetadata.new(audience: :repo, custom: %{team: "a"})
+      removed = NodeMetadata.new(custom: %{team: "b", ticket: 7})
+
+      merged = NodeMetadata.merge(survivor, removed)
+      assert merged.custom == %{team: "a", ticket: 7}
+      assert merged.audience == :repo
+    end
+  end
 end

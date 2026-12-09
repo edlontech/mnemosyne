@@ -301,7 +301,7 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
         winner_meta =
           Map.get(meta_updates, winner_id) || Map.get(all_meta, winner_id, NodeMetadata.new())
 
-        merged = merge_metadata(winner_meta, Map.get(all_meta, loser_id))
+        merged = NodeMetadata.merge(winner_meta, Map.get(all_meta, loser_id))
 
         {cs, Map.put(meta_updates, winner_id, merged)}
       end)
@@ -329,26 +329,6 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
         else: Changeset.add_link(acc, winner_id, target_id, edge_type)
     end)
   end
-
-  defp merge_metadata(winner_meta, nil), do: winner_meta
-
-  defp merge_metadata(%NodeMetadata{} = winner, %NodeMetadata{} = loser) do
-    %NodeMetadata{
-      winner
-      | access_count: winner.access_count + loser.access_count,
-        cumulative_reward: winner.cumulative_reward + loser.cumulative_reward,
-        reward_count: winner.reward_count + loser.reward_count,
-        last_accessed_at: latest(winner.last_accessed_at, loser.last_accessed_at),
-        created_at: earliest(winner.created_at, loser.created_at)
-    }
-    |> NodeMetadata.merge_custom(loser)
-  end
-
-  defp latest(nil, b), do: b
-  defp latest(a, nil), do: a
-  defp latest(a, b), do: if(DateTime.compare(a, b) == :gt, do: a, else: b)
-
-  defp earliest(a, b), do: if(DateTime.compare(a, b) == :lt, do: a, else: b)
 
   defp find_orphaned_tags(backend_mod, bs) do
     with {:ok, tags, bs} <- backend_mod.get_nodes_by_type([:tag], bs) do
