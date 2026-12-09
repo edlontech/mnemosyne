@@ -179,6 +179,9 @@ defmodule Mnemosyne.Pipeline.HopControl do
     end
   end
 
+  defp threshold(_node, %Config{rerank_threshold: threshold}) when is_float(threshold),
+    do: threshold
+
   defp threshold(node, config),
     do: Config.resolve_value_function(config, NodeProtocol.node_type(node)).threshold
 

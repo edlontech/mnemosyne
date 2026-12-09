@@ -60,9 +60,9 @@ When `config.decision` names a decision model, it replaces the LLM controller. O
 
 - Retrieval stops when "enough" is at least 0.5 likely.
 - The most relevant candidates become the focus of the next hop.
-- Each judged candidate takes its relevance probability as raw score, and candidates below their node type's `threshold` are dropped. Candidates outside the top 20 keep their cosine score.
+- Each judged candidate takes its relevance probability as raw score, and candidates below `config.rerank_threshold` are dropped. When it is `nil` (the default), each node type's `threshold` applies instead; those are calibrated for cosine relevance, so set `rerank_threshold` when a probability cutoff should differ. Candidates outside the top 20 keep their cosine score.
 
-The final pool is judged once more before the value function ranks it, even with `max_hops: 0`. If the request fails, retrieval continues with the candidates unchanged.
+The final pool is judged once more before the value function ranks it, even with `max_hops: 0`. In episodic mode, when every retrieved fact is rejected, recall returns no episodes rather than falling back to a direct episode search; that fallback, used when facts have no provenance, is judged the same way. If the request fails, retrieval continues with the candidates unchanged.
 
 ## Value Function
 

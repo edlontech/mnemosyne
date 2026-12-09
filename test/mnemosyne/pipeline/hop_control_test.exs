@@ -187,6 +187,20 @@ defmodule Mnemosyne.Pipeline.HopControlTest do
     end
   end
 
+  describe "rerank/3 with a rerank threshold" do
+    test "drops judged candidates below the rerank threshold instead of the type threshold" do
+      config = %{@decision_config | rerank_threshold: 0.5}
+      candidates = [semantic_candidate("s1", 0.9, 0), semantic_candidate("s2", 0.8, 0)]
+
+      expect(MockLLM, :evaluate, fn _state, _questions, _opts ->
+        {:ok, %LLM.Response{content: %{"c0" => 0.4, "c1" => 0.6}, model: "test", usage: %{}}}
+      end)
+
+      assert [%TaggedCandidate{node: %{id: "s2"}, score: 0.6}] =
+               HopControl.rerank("query", candidates, %{ctx() | config: config})
+    end
+  end
+
   describe "assess/5 - sufficiency decision" do
     test "returns :stop and records the hop when the controller says enough" do
       candidates = [semantic_candidate("s1", 0.9, 0)]

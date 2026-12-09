@@ -1283,6 +1283,72 @@ defmodule Mnemosyne.Pipeline.RetrievalTest do
       ids = candidate_ids(result)
       assert "ep_1" in ids or "ep_2" in ids
     end
+
+    test "a decision model judges the episodic fallback" do
+      graph = build_test_graph()
+      stub_retrieval_llm("episodic", "server crash")
+      stub_default_embedding()
+
+      config = %Config{
+        llm: %{model: "test:model", opts: %{}},
+        embedding: %{model: "test:embed", opts: %{}},
+        value_function: @value_function,
+        decision: %{model: "test:decision", opts: %{}},
+        rerank_threshold: 0.5
+      }
+
+      # The kept fact has no provenance, so no episode maps from it.
+      stub(Mnemosyne.MockLLM, :evaluate, fn state, _questions, _opts ->
+        probabilities =
+          Map.new(state.candidates, fn %{id: id, content: content} ->
+            {id, if(content =~ ~r/Server crashed|BEAM/, do: 0.9, else: 0.05)}
+          end)
+
+        {:ok, %LLM.Response{content: probabilities, model: "mock:test", usage: %{}}}
+      end)
+
+      {:ok, result, _trace} =
+        Retrieval.retrieve(
+          "What happened during the crash?",
+          retrieval_opts(graph, config: config, max_hops: 0)
+        )
+
+      ids = candidate_ids(result)
+      assert "ep_1" in ids
+      refute "ep_2" in ids
+      refute "sg_1" in ids
+    end
+
+    test "episodic mode returns nothing when a decision model rejects every fact" do
+      graph = build_provenance_graph()
+      stub_retrieval_llm("episodic", "pooling")
+      stub_default_embedding()
+
+      config = %Config{
+        llm: %{model: "test:model", opts: %{}},
+        embedding: %{model: "test:embed", opts: %{}},
+        value_function: @value_function,
+        decision: %{model: "test:decision", opts: %{}},
+        rerank_threshold: 0.5
+      }
+
+      expect(Mnemosyne.MockLLM, :evaluate, 1, fn state, _questions, _opts ->
+        {:ok,
+         %LLM.Response{
+           content: Map.new(state.candidates, &{&1.id, 0.05}),
+           model: "mock:test",
+           usage: %{}
+         }}
+      end)
+
+      {:ok, result, _trace} =
+        Retrieval.retrieve(
+          "What did we agree with Salesforce?",
+          retrieval_opts(graph, config: config, max_hops: 0)
+        )
+
+      assert candidate_ids(result) == []
+    end
   end
 
   defp collect_embeds(acc) do

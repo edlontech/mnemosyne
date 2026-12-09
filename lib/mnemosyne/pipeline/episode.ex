@@ -266,6 +266,7 @@ defmodule Mnemosyne.Pipeline.Episode do
   defp judge_window(ctx, steps, next_observation, opts) do
     last = List.last(steps)
     overlay = Config.resolve_overlay(ctx.config, :get_reward)
+    salience_overlay = Config.resolve_overlay(ctx.config, :salience)
 
     state = %{
       goal: ctx.goal,
@@ -294,7 +295,8 @@ defmodule Mnemosyne.Pipeline.Episode do
 
         memorable =
           "Does step #{number} contain facts, decisions, preferences or outcomes " <>
-            "worth remembering after this task ends?"
+            "worth remembering after this task ends?" <>
+            if salience_overlay, do: "\n\n#{salience_overlay}", else: ""
 
         acc |> Map.put("reward_#{number}", reward) |> Map.put("memorable_#{number}", memorable)
       end)

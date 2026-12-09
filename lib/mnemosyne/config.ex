@@ -148,6 +148,11 @@ defmodule Mnemosyne.Config do
                        description:
                          "With a decision model, steps whose probability of holding information worth remembering falls below this value skip fact extraction. `0.0` disables the gate"
                      ),
+                   rerank_threshold:
+                     Zoi.default(Zoi.optional(Zoi.float()), nil,
+                       description:
+                         "With a decision model, judged recall candidates whose probability of helping answer the query falls below this value are dropped. `nil` uses each node type's value-function threshold, which is calibrated for cosine relevance rather than probability"
+                     ),
                    backend: Zoi.optional(@backend_schema),
                    value_function: @vf_schema,
                    episodic_validation:
@@ -207,6 +212,11 @@ defmodule Mnemosyne.Config do
       Zoi.default(Zoi.float(), 0.2,
         description:
           "With a decision model, steps whose probability of holding information worth remembering falls below this value skip fact extraction. `0.0` disables the gate"
+      ),
+    rerank_threshold:
+      Zoi.default(Zoi.optional(Zoi.float()), nil,
+        description:
+          "With a decision model, judged recall candidates whose probability of helping answer the query falls below this value are dropped. `nil` uses each node type's value-function threshold, which is calibrated for cosine relevance rather than probability"
       ),
     backend: Zoi.optional(@backend_schema),
     value_function: @vf_schema,

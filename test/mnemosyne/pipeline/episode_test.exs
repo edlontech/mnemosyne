@@ -355,6 +355,29 @@ defmodule Mnemosyne.Pipeline.EpisodeTest do
       assert [%{reward: 0.9, salience: 0.05}, %{reward: 0.5, salience: 0.7}] = episode.steps
     end
 
+    test "appends the profile's salience overlay to the salience questions only" do
+      stub_llm()
+      stub_embedding()
+
+      profile = %Mnemosyne.ExtractionProfile{
+        name: :meeting,
+        overlays: %{salience: "Small talk is not worth remembering.", get_reward: "Reward rule."}
+      }
+
+      config = %{@test_config | decision: %{model: "test:decision", opts: %{}}}
+      opts = @default_opts ++ [config: %{config | extraction_profile: profile}]
+
+      expect(Mnemosyne.MockLLM, :evaluate, fn _state, questions, _opts ->
+        assert questions["memorable_1"] =~ "Small talk is not worth remembering."
+        refute questions["memorable_1"] =~ "Reward rule."
+        refute questions["reward_1"] =~ "Small talk"
+
+        {:ok, %LLM.Response{content: %{}, model: "mock:decision", usage: %{}}}
+      end)
+
+      assert {:ok, _episode} = Episode.standardize(Episode.new("Test goal"), @raw_steps, opts)
+    end
+
     test "falls back to neutral rewards and no salience when the request fails" do
       stub_llm()
       stub_embedding()

@@ -168,13 +168,14 @@ defmodule Mnemosyne.Pipeline.Retrieval do
 
     post_multihop_count = length(candidates)
     multihop_rejected = hop0_count - min(hop0_count, post_multihop_count)
+    all_rejected? = hop0_count > 0 and post_multihop_count == 0
 
     {prov_us, {candidates, support}} =
       :timer.tc(fn ->
         {candidates, support} =
           candidates
           |> apply_value_function(ctx)
-          |> finalize_for_mode(ctx)
+          |> finalize_for_mode(ctx, all_rejected?)
 
         {maybe_expand_provenance(candidates, ctx.backend, ctx.mode), support}
       end)
@@ -513,7 +514,9 @@ defmodule Mnemosyne.Pipeline.Retrieval do
   # final result maps back to provenance-linked episodic nodes. An episodic
   # node's score aggregates the scores of all retrieved semantic nodes that
   # trace back to it, so episodes grounding many retrieved facts rank higher.
-  defp finalize_for_mode(candidates, %{mode: :episodic} = ctx) do
+  # When a decision model rejected every retrieved fact, the episodes behind
+  # them are no better, so the direct search fallback is skipped.
+  defp finalize_for_mode(candidates, %{mode: :episodic} = ctx, all_rejected?) do
     {mod, bs} = ctx.backend
 
     # episodic id => {summed score, contributing semantic ids}
@@ -542,6 +545,9 @@ defmodule Mnemosyne.Pipeline.Retrieval do
       |> Enum.sort_by(& &1.score, :desc)
 
     case episodic do
+      [] when all_rejected? ->
+        {[], %{}}
+
       [] ->
         {direct_episodic_fallback(ctx), %{}}
 
@@ -556,7 +562,7 @@ defmodule Mnemosyne.Pipeline.Retrieval do
     end
   end
 
-  defp finalize_for_mode(candidates, _ctx), do: {candidates, %{}}
+  defp finalize_for_mode(candidates, _ctx, _all_rejected?), do: {candidates, %{}}
 
   defp add_support(acc, episode_id, semantic_id, score) do
     Map.update(acc, episode_id, {score, [semantic_id]}, fn {sum, ids} ->
@@ -565,7 +571,8 @@ defmodule Mnemosyne.Pipeline.Retrieval do
   end
 
   # Fallback for graphs with no semantic layer (or no provenance links):
-  # search episodic and subgoal nodes directly by embedding.
+  # search episodic and subgoal nodes directly by embedding, judged like any
+  # other pool.
   defp direct_episodic_fallback(ctx) do
     {mod, bs} = ctx.backend
 
@@ -581,6 +588,7 @@ defmodule Mnemosyne.Pipeline.Retrieval do
 
     found
     |> Enum.map(fn {node, score} -> TaggedCandidate.from_hop_0(node, score) end)
+    |> then(&HopControl.rerank(ctx.query, &1, ctx))
     |> apply_value_function(ctx)
   end
 
