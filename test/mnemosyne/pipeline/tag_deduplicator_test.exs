@@ -87,6 +87,58 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
     end
   end
 
+  describe "deduplicate/2 label normalization" do
+    setup do
+      {:ok, backend} = InMemory.init([])
+      %{opts: [backend: {InMemory, backend}]}
+    end
+
+    defp surviving_labels(labels, opts) do
+      changeset = %Changeset{
+        additions:
+          labels
+          |> Enum.with_index()
+          |> Enum.map(fn {label, i} -> make_tag("tag_#{i}", label) end)
+      }
+
+      assert {:ok, result} = TagDeduplicator.deduplicate(changeset, opts)
+      Enum.map(result.additions, & &1.label)
+    end
+
+    test "collapses plural and separator variants", %{opts: opts} do
+      for labels <- [
+            ["feature flag", "feature flags"],
+            ["feature flag", "Feature-Flags"],
+            ["feature flag", "feature_flag"],
+            ["feature flag", "feature   flag"],
+            ["API", "APIs"],
+            ["query", "queries"],
+            ["branch", "branches"],
+            ["process", "processes"]
+          ] do
+        assert surviving_labels(labels, opts) == [hd(labels)]
+      end
+    end
+
+    test "keeps short words and unrelated labels distinct", %{opts: opts} do
+      for labels <- [["IO", "iOS"], ["new", "news"], ["feature flag", "feature"]] do
+        assert surviving_labels(labels, opts) == labels
+      end
+    end
+
+    test "matches a plural against an existing singular graph tag", %{opts: opts} do
+      {InMemory, backend} = opts[:backend]
+
+      {:ok, backend} =
+        InMemory.apply_changeset(
+          %Changeset{additions: [make_tag("tag_existing", "feature flag")]},
+          backend
+        )
+
+      assert surviving_labels(["feature flags"], backend: {InMemory, backend}) == []
+    end
+  end
+
   describe "deduplicate/2 against graph" do
     test "reuses existing graph tag instead of creating new one" do
       existing_tag = make_tag("tag_existing", "database")

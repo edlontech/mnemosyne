@@ -81,6 +81,15 @@ defmodule Mnemosyne.Pipeline.Prompts.GetSemantic do
             naming the underlying entity explicitly.
           - If a concept is a verb, use its base (lemma) form (e.g. "deploy", not
             "deployed" or "deploying").
+          - If a concept is a common noun, use its singular form (e.g. "feature flag",
+            not "feature flags").
+          - Canonical names: a concept naming a person, organization, product or other
+            named entity MUST use the most complete name the trajectory gives for it
+            (e.g. "John Doe", not "John"), even when the statement uses a shorter
+            form. Never emit both the short and the full form.
+          - Acronyms: when the trajectory spells out an acronym, use the spelled-out
+            form as the concept (e.g. "Model Context Protocol", not "MCP"). When it
+            never does, keep the acronym as written; do NOT guess an expansion.
           - NO schema or type labels: you are FORBIDDEN from using meta-labels such as
             "Name", "Person", "Year", "Date", "Location", "Category". Concepts are
             content-bearing phrases, not type names.

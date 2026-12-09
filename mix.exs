@@ -57,6 +57,7 @@ defmodule Mnemosyne.MixProject do
       {:fine, "~> 0.1.6", only: [:dev, :test], runtime: false},
       {:ex_cedar, "~> 0.1", optional: true},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      {:inflex, "~> 2.1"},
       {:assert_eventually, "~> 1.0", only: :test},
       {:mimic, "~> 2.0", only: :test},
       {:mix_audit, ">= 0.0.0", only: [:dev, :test], runtime: false},

@@ -3,9 +3,12 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   Deduplicates Tag nodes in a changeset against both the existing
   graph and other tags within the same batch.
 
-  Tags are matched by normalized label (lowercase + trim). When a
-  duplicate is found, the new tag is removed and all links referencing
-  it are rewritten to point to the existing tag.
+  Tags are matched by a normalized key: lowercase, with whitespace,
+  hyphens and underscores treated as one separator, and each word
+  singularized. The key is only used for matching;
+  the surviving tag keeps its original label. When a duplicate is found,
+  the new tag is removed and all links referencing it are rewritten to
+  point to the existing tag.
   """
 
   alias Mnemosyne.Graph.Changeset
@@ -68,7 +71,19 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     end
   end
 
-  defp normalize_label(label), do: label |> String.trim() |> String.downcase()
+  defp normalize_label(label) do
+    label
+    |> String.downcase()
+    |> String.split(~r/[\s_-]+/u, trim: true)
+    |> Enum.map_join(" ", &singularize/1)
+  end
+
+  # Short words are left alone so acronyms such as "iOS" and "IO" stay apart.
+  # NOTE: Inflex still maps "https" to "http" and "nats" to "nat", and misses
+  # "caches"; add an exception list if such merges show up.
+  defp singularize(word) do
+    if String.length(word) > 3, do: Inflex.singularize(word), else: word
+  end
 
   defp deduplicate_batch(tags) do
     {kept, rewrites, _seen} =
