@@ -10,8 +10,6 @@ defmodule Mnemosyne.Pipeline.Prompts.MergeTag do
   Returns structured output via `chat_structured/3` using a Zoi schema.
   """
 
-  @behaviour Mnemosyne.Prompt
-
   alias Mnemosyne.Errors.Invalid.PromptError
 
   @doc "Returns the Zoi schema for structured LLM output validation."
@@ -24,7 +22,6 @@ defmodule Mnemosyne.Pipeline.Prompts.MergeTag do
   `tag` and each entry of `candidates` are `%{label: String.t(), facts: [String.t()]}`.
   Candidates are numbered from 1 in list order.
   """
-  @impl true
   @spec build_messages(map()) :: [map()]
   def build_messages(%{tag: tag, candidates: candidates} = variables) do
     overlay = if variables[:overlay], do: "\n\n#{variables.overlay}", else: ""
@@ -76,7 +73,6 @@ defmodule Mnemosyne.Pipeline.Prompts.MergeTag do
   end
 
   @doc "Parses the selected candidate number from the LLM response."
-  @impl true
   @spec parse_response(map()) ::
           {:ok, {:match, pos_integer()} | :none} | {:error, PromptError.t()}
   def parse_response(%{match: 0}), do: {:ok, :none}
