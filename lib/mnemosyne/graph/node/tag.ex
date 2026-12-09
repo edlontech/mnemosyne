@@ -1,6 +1,9 @@
 defmodule Mnemosyne.Graph.Node.Tag do
   @moduledoc """
   Tag node used to label and categorize other nodes in the graph.
+
+  `aliases` holds the labels of tags that were merged into this one, so
+  those labels keep resolving to it.
   """
   alias Mnemosyne.Graph.Edge
 
@@ -8,6 +11,7 @@ defmodule Mnemosyne.Graph.Node.Tag do
   defstruct [
     :id,
     :label,
+    aliases: [],
     embedding: nil,
     links: Edge.empty_links(),
     created_at: nil
@@ -16,6 +20,7 @@ defmodule Mnemosyne.Graph.Node.Tag do
   @type t :: %__MODULE__{
           id: String.t(),
           label: String.t(),
+          aliases: [String.t()],
           embedding: [float()] | nil,
           links: %{Edge.edge_type() => MapSet.t()},
           created_at: DateTime.t() | nil

@@ -4,6 +4,7 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETSTest do
   alias Mnemosyne.Errors.Framework.StorageError
   alias Mnemosyne.Graph.Changeset
   alias Mnemosyne.Graph.Node.Semantic
+  alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.GraphBackends.Persistence.DETS, as: PersistenceDETS
   alias Mnemosyne.IngestionReceipt
   alias Mnemosyne.NodeMetadata
@@ -51,6 +52,32 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETSTest do
       {:ok, graph, _metadata, _ingestions} = PersistenceDETS.load(state)
       assert %Semantic{id: "s1"} = graph.nodes["s1"]
       assert %Semantic{id: "s2"} = graph.nodes["s2"]
+
+      :dets.close(state.ref)
+    end
+
+    test "loads a tag stored without aliases with an empty list", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "old_tag.dets")
+      {:ok, state} = PersistenceDETS.init(path: path)
+
+      old_record = Map.delete(%Tag{id: "t1", label: "MCP"}, :aliases)
+      :ok = :dets.insert(state.ref, {"t1", old_record})
+
+      {:ok, graph, _metadata, _ingestions} = PersistenceDETS.load(state)
+      assert %Tag{label: "MCP", aliases: []} = graph.nodes["t1"]
+
+      :dets.close(state.ref)
+    end
+
+    test "round-trips tag aliases", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "aliases.dets")
+      {:ok, state} = PersistenceDETS.init(path: path)
+      tag = %Tag{id: "t1", label: "Model Context Protocol", aliases: ["MCP"]}
+
+      assert :ok = PersistenceDETS.save(Changeset.add_node(Changeset.new(), tag), state)
+
+      {:ok, graph, _metadata, _ingestions} = PersistenceDETS.load(state)
+      assert graph.nodes["t1"].aliases == ["MCP"]
 
       :dets.close(state.ref)
     end

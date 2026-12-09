@@ -9,6 +9,7 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
 
   alias Mnemosyne.Graph
   alias Mnemosyne.Graph.Node, as: NodeProtocol
+  alias Mnemosyne.Graph.Node.Tag
 
   @default_path "mnemosyne.dets"
 
@@ -40,6 +41,9 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
 
           {{:ingestion, source_id}, record}, {g, m, i} ->
             {g, m, Map.put(i, source_id, record)}
+
+          {_id, %Tag{} = tag}, {g, m, i} ->
+            {Graph.put_node(g, Map.put_new(tag, :aliases, [])), m, i}
 
           {_id, node}, {g, m, i} ->
             {Graph.put_node(g, node), m, i}
