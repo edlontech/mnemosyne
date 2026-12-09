@@ -139,6 +139,63 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
     end
   end
 
+  describe "deduplicate/2 aliases" do
+    defp backend_with(tags) do
+      {:ok, backend} = InMemory.init([])
+      {:ok, backend} = InMemory.apply_changeset(%Changeset{additions: tags}, backend)
+      [backend: {InMemory, backend}]
+    end
+
+    defp linked_changeset(label) do
+      Changeset.new()
+      |> Changeset.add_node(make_tag("tag_new", label))
+      |> Changeset.add_node(make_semantic("sem_1"))
+      |> Changeset.add_link("tag_new", "sem_1", :membership)
+    end
+
+    test "a new tag matching a stored alias resolves to the stored tag" do
+      stored = %Tag{id: "tag_mcp", label: "Model Context Protocol", aliases: ["MCP"]}
+
+      assert {:ok, result} =
+               TagDeduplicator.deduplicate(linked_changeset("mcp"), backend_with([stored]))
+
+      assert Enum.filter(result.additions, &match?(%Tag{}, &1)) == []
+      assert result.links == [{"tag_mcp", "sem_1", :membership}]
+    end
+
+    test "alias matching uses the matching key" do
+      stored = %Tag{id: "tag_ff", label: "toggle", aliases: ["feature flag"]}
+
+      assert {:ok, result} =
+               TagDeduplicator.deduplicate(
+                 linked_changeset("Feature-Flags"),
+                 backend_with([stored])
+               )
+
+      assert result.links == [{"tag_ff", "sem_1", :membership}]
+    end
+
+    test "a stored label wins over another tag's alias" do
+      # Ids chosen so either map insertion order would let the alias win by accident.
+      for {label_id, alias_id} <- [{"tag_a", "tag_z"}, {"tag_z", "tag_a"}] do
+        stored = [
+          %Tag{id: label_id, label: "John"},
+          %Tag{id: alias_id, label: "John Doe", aliases: ["John"]}
+        ]
+
+        assert {:ok, result} =
+                 TagDeduplicator.deduplicate(linked_changeset("john"), backend_with(stored))
+
+        assert result.links == [{label_id, "sem_1", :membership}]
+      end
+    end
+
+    test "match_key/1" do
+      assert TagDeduplicator.match_key("Feature-Flags") == "feature flag"
+      assert TagDeduplicator.match_key("  ") == ""
+    end
+  end
+
   describe "deduplicate/2 against graph" do
     test "reuses existing graph tag instead of creating new one" do
       existing_tag = make_tag("tag_existing", "database")

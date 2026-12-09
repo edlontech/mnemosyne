@@ -9,6 +9,9 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   the surviving tag keeps its original label. When a duplicate is found,
   the new tag is removed and all links referencing it are rewritten to
   point to the existing tag.
+
+  A stored tag also matches through its `aliases`, the labels of tags
+  that `Mnemosyne.Pipeline.TagConsolidator` merged into it.
   """
 
   alias Mnemosyne.Graph.Changeset
@@ -71,7 +74,14 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     end
   end
 
-  defp normalize_label(label) do
+  @doc """
+  Returns the key two labels must share to count as the same tag.
+
+  Lowercases the label, treats whitespace, hyphens and underscores as one
+  separator, and singularizes each word longer than three characters.
+  """
+  @spec match_key(String.t()) :: String.t()
+  def match_key(label) do
     label
     |> String.downcase()
     |> String.split(~r/[\s_-]+/u, trim: true)
@@ -88,7 +98,7 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   defp deduplicate_batch(tags) do
     {kept, rewrites, _seen} =
       Enum.reduce(tags, {[], %{}, %{}}, fn tag, {acc, rw, seen} ->
-        normalized = normalize_label(tag.label)
+        normalized = match_key(tag.label)
 
         case Map.get(seen, normalized) do
           nil ->
@@ -114,13 +124,16 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     end
   end
 
+  # Labels are put last so a stored label always wins over another tag's alias.
   defp build_graph_lookup(graph_tags) do
-    Map.new(graph_tags, fn tag -> {normalize_label(tag.label), tag.id} end)
+    aliases = for tag <- graph_tags, label <- tag.aliases, do: {match_key(label), tag.id}
+    labels = Enum.map(graph_tags, &{match_key(&1.label), &1.id})
+    Map.new(aliases ++ labels)
   end
 
   defp deduplicate_against_graph(kept_tags, graph_lookup, rewrites) do
     Enum.reduce(kept_tags, rewrites, fn tag, acc ->
-      normalized = normalize_label(tag.label)
+      normalized = match_key(tag.label)
 
       case Map.get(graph_lookup, normalized) do
         nil -> acc
