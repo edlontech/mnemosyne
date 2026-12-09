@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.10.0](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.9.0...mnemosyne-v0.10.0) (2026-12-09)
+
+
+### Features
+
+* Added a salience overlay and rerank threshold, and skipped the episodic fallback when every fact is rejected ([0db3fa5](https://github.com/edlontech/mnemosyne/commit/0db3fa5048f124d42301059035c620b7a61d7193))
+* **prompts:** Added the MergeTag prompt ([4218a6f](https://github.com/edlontech/mnemosyne/commit/4218a6fe776c6177d387663c148faf218b74b9d4))
+* **tag-consolidation:** Added TagConsolidator to merge tags naming the same entity ([bff206b](https://github.com/edlontech/mnemosyne/commit/bff206bc52280e3832ea7ac6275d94b00a89b3c5))
+* **tag-consolidation:** Exposed consolidate_tags/2 on the maintenance lane ([87fbe82](https://github.com/edlontech/mnemosyne/commit/87fbe82a1ca23237ab65bb749feed0fa54a61269))
+* **tag-deduplication:** Match plural and separator variants and ask for canonical concept names ([335bfb3](https://github.com/edlontech/mnemosyne/commit/335bfb35edff1a6b1c6f6d5638f8451b98a659ce))
+* **tag-deduplication:** Resolved new tags against stored aliases ([a9f3227](https://github.com/edlontech/mnemosyne/commit/a9f3227b3fe4f7bf49c1d60872c2577698e2c2fe))
+* **tag:** Added aliases to Tag nodes, custom backends must default the field for stored tags ([5c13781](https://github.com/edlontech/mnemosyne/commit/5c1378188f06e2833ec822a80cb43c0550bd9024))
+
+
+### Bug Fixes
+
+* **tag-consolidation:** Tolerated stored tags without the aliases field ([101ed54](https://github.com/edlontech/mnemosyne/commit/101ed54e1b9afd1db0af48f7f3a30da367141f6e))
+
 ## [0.9.0](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.8.0...mnemosyne-v0.9.0) (2026-11-18)
 
 
