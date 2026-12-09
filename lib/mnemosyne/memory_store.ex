@@ -5,7 +5,8 @@ defmodule Mnemosyne.MemoryStore do
   Uses a two-lane queue for concurrent operations:
   - **Write lane**: serialized queue for changesets, ingestion commits, and deletions.
     Only one write runs at a time; others enqueue.
-  - **Maintenance lane**: single slot for consolidate/decay operations.
+  - **Maintenance lane**: single slot for consolidation (semantic or tag), decay,
+    validation and repair operations.
   - **Recall lane**: multiple concurrent retrieval+reasoning tasks (unchanged).
 
   Write tasks return deltas applied to the GenServer's current backend state,
@@ -39,6 +40,7 @@ defmodule Mnemosyne.MemoryStore do
   alias Mnemosyne.Pipeline.Retrieval
   alias Mnemosyne.Pipeline.Retrieval.TouchedNode
   alias Mnemosyne.Pipeline.SemanticConsolidator
+  alias Mnemosyne.Pipeline.TagConsolidator
   alias Mnemosyne.Pipeline.TagDeduplicator
   alias Mnemosyne.Telemetry
 
@@ -119,6 +121,12 @@ defmodule Mnemosyne.MemoryStore do
   @spec consolidate_semantics(GenServer.server(), keyword()) :: :ok | {:error, AccessError.t()}
   def consolidate_semantics(server, opts \\ []) do
     GenServer.call(server, {:maintenance, :consolidate_semantics, opts})
+  end
+
+  @doc "Merges tags that name the same entity."
+  @spec consolidate_tags(GenServer.server(), keyword()) :: :ok | {:error, AccessError.t()}
+  def consolidate_tags(server, opts \\ []) do
+    GenServer.call(server, {:maintenance, :consolidate_tags, opts})
   end
 
   @doc "Prunes low-utility nodes via decay scoring."
@@ -240,9 +248,16 @@ defmodule Mnemosyne.MemoryStore do
     {:noreply, enqueue_or_dispatch_write({:delete_nodes, node_ids, nil}, state)}
   end
 
+  @maintenance_operations [
+    :consolidate_semantics,
+    :consolidate_tags,
+    :decay_nodes,
+    :validate_episodic,
+    :repair_graph
+  ]
+
   @impl true
-  def handle_cast({operation, opts}, state)
-      when operation in [:consolidate_semantics, :decay_nodes, :validate_episodic, :repair_graph] do
+  def handle_cast({operation, opts}, state) when operation in @maintenance_operations do
     case admit_maintenance(operation, opts, state) do
       {:ok, state} -> {:noreply, state}
       {:error, _} -> {:noreply, state}
@@ -251,7 +266,7 @@ defmodule Mnemosyne.MemoryStore do
 
   @impl true
   def handle_call({:maintenance, operation, opts}, _from, state)
-      when operation in [:consolidate_semantics, :decay_nodes, :validate_episodic, :repair_graph] do
+      when operation in @maintenance_operations do
     case admit_maintenance(operation, opts, state) do
       {:ok, state} -> {:reply, :ok, state}
       {:error, _} = error -> {:reply, error, state}
@@ -898,28 +913,29 @@ defmodule Mnemosyne.MemoryStore do
   end
 
   defp spawn_maintenance_task({:consolidate_semantics, opts, from}, state) do
-    backend = state.backend
-    config = state.config
-    repo_id = state.repo_id
-    llm = state.llm
-    embedding = state.embedding
-    context = model_context(state, :consolidate_semantics)
-    access_control = state.access_control
+    span = [:consolidator, :consolidate]
 
-    task =
-      Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        consolidation_opts =
-          opts
-          |> Keyword.merge(backend: backend, config: config, llm: llm, embedding: embedding)
-          |> Keyword.put(:access_control, access_control)
-          |> Keyword.put(:model_context, context)
+    spawn_consolidation(
+      :consolidate_semantics,
+      span,
+      &SemanticConsolidator.consolidate/1,
+      opts,
+      from,
+      state
+    )
+  end
 
-        Telemetry.span([:consolidator, :consolidate], %{repo_id: repo_id}, fn ->
-          run_maintenance(&SemanticConsolidator.consolidate/1, consolidation_opts)
-        end)
-      end)
+  defp spawn_maintenance_task({:consolidate_tags, opts, from}, state) do
+    span = [:tag_consolidator, :consolidate]
 
-    {task.ref, {:consolidate_semantics, from}}
+    spawn_consolidation(
+      :consolidate_tags,
+      span,
+      &TagConsolidator.consolidate/1,
+      opts,
+      from,
+      state
+    )
   end
 
   defp spawn_maintenance_task({:decay_nodes, opts, from}, state) do
@@ -970,6 +986,31 @@ defmodule Mnemosyne.MemoryStore do
       end)
 
     {task.ref, {:repair_graph, from}}
+  end
+
+  defp spawn_consolidation(operation, span, consolidate, opts, from, state) do
+    backend = state.backend
+    config = state.config
+    repo_id = state.repo_id
+    llm = state.llm
+    embedding = state.embedding
+    context = model_context(state, operation)
+    access_control = state.access_control
+
+    task =
+      Task.Supervisor.async_nolink(state.task_supervisor, fn ->
+        consolidation_opts =
+          opts
+          |> Keyword.merge(backend: backend, config: config, llm: llm, embedding: embedding)
+          |> Keyword.put(:access_control, access_control)
+          |> Keyword.put(:model_context, context)
+
+        Telemetry.span(span, %{repo_id: repo_id}, fn ->
+          run_maintenance(consolidate, consolidation_opts)
+        end)
+      end)
+
+    {task.ref, {operation, from}}
   end
 
   defp run_maintenance(fun, opts) do
@@ -1046,19 +1087,11 @@ defmodule Mnemosyne.MemoryStore do
     {:noreply, new_state}
   end
 
-  defp notify_maintenance(:consolidate_semantics, result, state) do
-    Notifier.safe_notify(
-      state.notifier,
-      state.repo_id,
-      {:consolidation_completed,
-       %{
-         checked: result.checked,
-         deleted: result.deleted,
-         merged: result.merged,
-         deleted_ids: result.deleted_ids
-       }, %{}}
-    )
-  end
+  defp notify_maintenance(:consolidate_semantics, result, state),
+    do: notify_consolidation(:consolidation_completed, result, state)
+
+  defp notify_maintenance(:consolidate_tags, result, state),
+    do: notify_consolidation(:tag_consolidation_completed, result, state)
 
   defp notify_maintenance(:decay_nodes, result, state) do
     Notifier.safe_notify(
@@ -1336,6 +1369,20 @@ defmodule Mnemosyne.MemoryStore do
         pending_recalls: map_size(state.pending_recalls)
       },
       %{repo_id: state.repo_id, event: event}
+    )
+  end
+
+  defp notify_consolidation(event, result, state) do
+    Notifier.safe_notify(
+      state.notifier,
+      state.repo_id,
+      {event,
+       %{
+         checked: result.checked,
+         deleted: result.deleted,
+         merged: result.merged,
+         deleted_ids: result.deleted_ids
+       }, %{}}
     )
   end
 

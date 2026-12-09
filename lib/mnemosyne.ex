@@ -493,6 +493,31 @@ defmodule Mnemosyne do
   end
 
   @doc """
+  Merges tags that name the same entity in the repo's graph asynchronously.
+
+  Tags whose labels differ only by case, separators or plural form are merged
+  directly. A tag whose words are a subset of a longer tag ("John" and
+  "John Doe") or that spells its initials ("MCP" and "Model Context Protocol")
+  is merged when the LLM, shown facts linked to both labels, confirms they name
+  the same entity. The longer label survives, receives the other tag's links
+  and metadata, and keeps the merged label as an alias, so later ingestions of
+  that label attach to it without another LLM call. Returns immediately; the
+  consolidation runs in the background. Subscribe to Notifier events
+  (`:tag_consolidation_completed`) to observe results. Protected repos require
+  trusted repo membership via `:authorization` and an idle write lane.
+
+  ## Options
+
+    * `:supervisor` - Name of the Mnemosyne supervisor. Defaults to `Mnemosyne.Supervisor`.
+  """
+  @spec consolidate_tags(String.t(), keyword()) :: :ok | {:error, Mnemosyne.Errors.error()}
+  def consolidate_tags(repo_id, opts \\ []) do
+    with {:ok, pid} <- lookup_repo(repo_id, opts) do
+      MemoryStore.consolidate_tags(pid, opts)
+    end
+  end
+
+  @doc """
   Prunes low-utility nodes from the repo's graph via decay scoring asynchronously.
 
   Scores nodes on recency, frequency, and reward signals and removes those

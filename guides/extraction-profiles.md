@@ -90,6 +90,7 @@ Overlays are keyed by pipeline step and apply only when present:
 | Reasoning | `:reason_episodic`, `:reason_semantic`, `:reason_procedural` |
 | Intent merger | `:merge_intent` |
 | Semantic consolidation | `:merge_semantic` |
+| Tag consolidation | `:merge_tag` |
 
 With `config.decision` set, `:get_reward` is appended to every per-step reward question and `:salience` to every per-step "worth remembering?" question, whose probability gates fact extraction against `config.fact_gate_threshold`.
 

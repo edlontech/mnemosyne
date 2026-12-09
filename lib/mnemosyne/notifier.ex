@@ -34,6 +34,13 @@ defmodule Mnemosyne.Notifier do
                merged: non_neg_integer(),
                deleted_ids: [String.t()]
              }, metadata()}
+          | {:tag_consolidation_completed,
+             %{
+               checked: non_neg_integer(),
+               deleted: non_neg_integer(),
+               merged: non_neg_integer(),
+               deleted_ids: [String.t()]
+             }, metadata()}
           | {:validation_completed,
              %{
                checked: non_neg_integer(),

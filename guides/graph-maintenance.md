@@ -1,6 +1,23 @@
 # Graph Maintenance
 
-Mnemosyne provides explicit operations for merging near-duplicate semantic knowledge and pruning low-utility graph nodes.
+Mnemosyne provides explicit operations for merging duplicate Tags, merging near-duplicate semantic knowledge and pruning low-utility graph nodes.
+
+## Tag Consolidation
+
+```elixir
+:ok = Mnemosyne.consolidate_tags("my-repo")
+```
+
+Ingestion already reuses a Tag when a new label differs only by case, separators or plural form. Tag consolidation handles what that cannot: different labels for the same entity, and duplicates already in the graph. Tags are compared inside one audience, in two steps:
+
+- Tags whose labels differ only by case, separators or plural form are merged without a model call.
+- A Tag whose words are a subset of a longer Tag ("John" and "John Doe"), or that spells its initials ("MCP" and "Model Context Protocol"), is sent to the LLM with all its candidates and up to three facts linked to each label. The LLM picks one candidate or none.
+
+The longer label survives. It receives the other Tag's links and metadata, stores the merged label in its `aliases`, and is re-embedded from its label and aliases. From then on, ingestion attaches that alias to the surviving Tag without an LLM call.
+
+A merge cannot be undone, and a learned alias applies to every later use of that label. The LLM is told to answer "none" when the facts do not settle the question or when several candidates fit, so an ambiguous "John" stays a separate Tag. Rejected candidates are judged again on the next run, so the LLM cost grows with the number of short Tags that have longer look-alikes. Labels with no lexical relation ("k8s" and "Kubernetes") are not compared.
+
+The prompt step is `:merge_tag`, for model overrides and profile overlays. Completion is reported as `:tag_consolidation_completed` with `checked`, `merged`, `deleted` and `deleted_ids`.
 
 ## Semantic Consolidation
 
@@ -50,9 +67,9 @@ If maintenance removes nodes listed in an ingestion receipt, submitting the same
 
 ## Operational Ordering
 
-Each repository has one non-queued maintenance slot. If consolidation and decay are requested back to back, the second request is dropped while the first is active.
+Each repository has one non-queued maintenance slot. If two maintenance operations are requested back to back, the second request is dropped while the first is active.
 
-When both are needed, run consolidation first and trigger decay only after receiving its `:consolidation_completed` notifier outcome. Otherwise, invoke decay manually later. Mnemosyne does not schedule maintenance operations.
+When several are needed, run tag consolidation first, semantic consolidation second and decay last, triggering each only after the previous one's notifier outcome (`:tag_consolidation_completed`, then `:consolidation_completed`). Merged Tags give semantic consolidation more candidate pairs, since it finds them through shared Tags. Otherwise, invoke the later operations manually. Mnemosyne does not schedule maintenance operations.
 
 ## Next Steps
 

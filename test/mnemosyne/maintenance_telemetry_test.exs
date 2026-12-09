@@ -98,6 +98,32 @@ defmodule Mnemosyne.MaintenanceTelemetryTest do
     :ok = MemoryStore.apply_changeset(store, cs)
   end
 
+  describe "tag consolidator telemetry" do
+    test "emits start and stop events with repo_id", %{tmp_dir: tmp_dir} do
+      attach_telemetry([:mnemosyne, :tag_consolidator, :consolidate, :start])
+      attach_telemetry([:mnemosyne, :tag_consolidator, :consolidate, :stop])
+
+      store = start_store(tmp_dir)
+      seed_semantic_nodes(store, 1)
+
+      assert_eventually(length(Graph.nodes_by_type(MemoryStore.get_graph(store), :tag)) == 1)
+
+      :ok = MemoryStore.consolidate_tags(store)
+
+      assert_receive {:telemetry, [:mnemosyne, :tag_consolidator, :consolidate, :start],
+                      %{monotonic_time: _}, %{repo_id: @test_repo_id}},
+                     500
+
+      assert_receive {:telemetry, [:mnemosyne, :tag_consolidator, :consolidate, :stop],
+                      measurements, %{repo_id: @test_repo_id}},
+                     500
+
+      assert is_integer(measurements.duration)
+      assert measurements.checked == 1
+      assert measurements.deleted == 0
+    end
+  end
+
   describe "consolidator telemetry" do
     test "emits start and stop events with repo_id", %{tmp_dir: tmp_dir} do
       attach_telemetry([:mnemosyne, :consolidator, :consolidate, :start])

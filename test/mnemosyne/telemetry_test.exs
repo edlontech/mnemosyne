@@ -43,6 +43,7 @@ defmodule Mnemosyne.TelemetryTest do
         [:mnemosyne, :tag_deduplicator, :deduplicate],
         [:mnemosyne, :decay, :prune],
         [:mnemosyne, :consolidator, :consolidate],
+        [:mnemosyne, :tag_consolidator, :consolidate],
         [:mnemosyne, :intent_merger, :merge],
         [:mnemosyne, :episodic_validation, :validate],
         [:mnemosyne, :graph_repair, :repair],

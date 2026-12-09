@@ -215,6 +215,7 @@ An override model replaces the base model; override options merge over base opti
 | Reasoning | `reason_episodic`, `reason_semantic`, `reason_procedural` | `chat_structured` |
 | Intent merger | `merge_intent` | `chat_structured` |
 | Semantic consolidation | `merge_semantic` | `chat_structured` |
+| Tag consolidation | `merge_tag` | `chat_structured` |
 
 ## Error Handling
 

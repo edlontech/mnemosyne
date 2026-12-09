@@ -2,6 +2,7 @@ Mimic.copy(Mnemosyne.Pipeline.IntentMerger)
 Mimic.copy(Mnemosyne.Pipeline.Reasoning)
 Mimic.copy(Mnemosyne.Pipeline.Retrieval)
 Mimic.copy(Mnemosyne.Pipeline.SemanticConsolidator)
+Mimic.copy(Mnemosyne.Pipeline.TagConsolidator)
 
 defmodule Mnemosyne.MemoryStoreTest do
   use ExUnit.Case, async: false
@@ -37,6 +38,7 @@ defmodule Mnemosyne.MemoryStoreTest do
   alias Mnemosyne.Pipeline.RecallResult
   alias Mnemosyne.Pipeline.Retrieval
   alias Mnemosyne.Pipeline.SemanticConsolidator
+  alias Mnemosyne.Pipeline.TagConsolidator
   alias Mnemosyne.Trajectory
 
   @moduletag :tmp_dir
@@ -1192,6 +1194,62 @@ defmodule Mnemosyne.MemoryStoreTest do
       :ok = MemoryStore.consolidate_semantics(pid)
       :ok = MemoryStore.consolidate_semantics(pid)
       assert %Graph{} = MemoryStore.get_graph(pid)
+    end
+  end
+
+  describe "consolidate_tags/2" do
+    test "passes trusted tag consolidation context", %{tmp_dir: tmp_dir} do
+      test_pid = self()
+      labels = %{environment: "test"}
+
+      stub(TagConsolidator, :consolidate, fn opts ->
+        send(test_pid, {:consolidation_opts, opts})
+
+        result = %{checked: 0, deleted: 0, merged: 0, deleted_ids: []}
+        {:ok, result, Keyword.fetch!(opts, :backend)}
+      end)
+
+      pid = start_store(tmp_dir, repo_id: "maintenance-repo", telemetry_labels: labels)
+
+      :ok = MemoryStore.consolidate_tags(pid, model_context: :caller_supplied)
+
+      assert_receive {:consolidation_opts, opts}
+      assert {InMemory, _} = opts[:backend]
+      assert %Config{} = opts[:config]
+      assert opts[:llm] == Mnemosyne.MockLLM
+      assert opts[:embedding] == Mnemosyne.MockEmbedding
+
+      assert opts[:model_context] == %Context{
+               repo_id: "maintenance-repo",
+               labels: labels,
+               operation: :consolidate_tags,
+               source_id: nil
+             }
+    end
+
+    test "merges duplicate tags", %{tmp_dir: tmp_dir} do
+      stub(Mnemosyne.MockLLM, :chat_structured, fn _messages, _schema, _opts ->
+        {:ok, %LLM.Response{content: %{match: 1}, model: "mock:test", usage: %{}}}
+      end)
+
+      pid = start_store(tmp_dir)
+
+      changeset =
+        Changeset.new()
+        |> Changeset.add_node(%Tag{id: "t1", label: "MCP"})
+        |> Changeset.add_node(%Tag{id: "t2", label: "Model Context Protocol"})
+
+      :ok = MemoryStore.apply_changeset(pid, changeset)
+      assert_eventually(length(Graph.nodes_by_type(MemoryStore.get_graph(pid), :tag)) == 2)
+
+      :ok = MemoryStore.consolidate_tags(pid)
+
+      assert_eventually(
+        match?(
+          [%Tag{id: "t2", aliases: ["MCP"]}],
+          Graph.nodes_by_type(MemoryStore.get_graph(pid), :tag)
+        )
+      )
     end
   end
 

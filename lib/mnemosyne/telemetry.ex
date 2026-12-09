@@ -43,6 +43,7 @@ defmodule Mnemosyne.Telemetry do
   ### Maintenance
   - `[:mnemosyne, :decay, :prune, :start | :stop | :exception]`
   - `[:mnemosyne, :consolidator, :consolidate, :start | :stop | :exception]`
+  - `[:mnemosyne, :tag_consolidator, :consolidate, :start | :stop | :exception]`
   - `[:mnemosyne, :intent_merger, :merge, :start | :stop | :exception]`
   - `[:mnemosyne, :episodic_validation, :validate, :start | :stop | :exception]`
   - `[:mnemosyne, :graph_repair, :repair, :start | :stop | :exception]`
@@ -79,6 +80,7 @@ defmodule Mnemosyne.Telemetry do
     @prefix ++ [:tag_deduplicator, :deduplicate],
     @prefix ++ [:decay, :prune],
     @prefix ++ [:consolidator, :consolidate],
+    @prefix ++ [:tag_consolidator, :consolidate],
     @prefix ++ [:intent_merger, :merge],
     @prefix ++ [:episodic_validation, :validate],
     @prefix ++ [:graph_repair, :repair],

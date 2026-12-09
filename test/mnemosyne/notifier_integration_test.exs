@@ -99,6 +99,37 @@ defmodule Mnemosyne.NotifierIntegrationTest do
     end
   end
 
+  describe "consolidate_tags notification" do
+    test "emits {:tag_consolidation_completed, stats, metadata} on success", %{tmp_dir: tmp_dir} do
+      repo_id = unique_repo_id()
+      pid = start_store(tmp_dir, repo_id: repo_id)
+
+      changeset =
+        Changeset.new()
+        |> Changeset.add_node(%Tag{id: "t1", label: "MCP"})
+        |> Changeset.add_node(%Tag{id: "t2", label: "Model Context Protocol"})
+
+      :ok = MemoryStore.apply_changeset(pid, changeset)
+
+      assert_eventually(
+        Enum.any?(TestNotifier.events(repo_id), &match?({:changeset_applied, _, %{}}, &1))
+      )
+
+      :ok = MemoryStore.consolidate_tags(pid)
+
+      assert_eventually(
+        Enum.any?(TestNotifier.events(repo_id), fn
+          {:tag_consolidation_completed, %{checked: 2, merged: 0, deleted: 0, deleted_ids: []},
+           %{}} ->
+            true
+
+          _ ->
+            false
+        end)
+      )
+    end
+  end
+
   describe "consolidate_semantics notification" do
     test "emits {:consolidation_completed, stats, metadata} on success", %{tmp_dir: tmp_dir} do
       repo_id = unique_repo_id()

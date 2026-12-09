@@ -508,6 +508,21 @@ defmodule MnemosyneTest do
     end
   end
 
+  describe "consolidate_tags/2" do
+    test "returns :ok for an open repo", %{tmp_dir: tmp_dir} do
+      start_supervisor(tmp_dir)
+      repo = open_test_repo(tmp_dir)
+
+      assert :ok = Mnemosyne.consolidate_tags(repo)
+    end
+
+    test "returns a NotFoundError for an unknown repo", %{tmp_dir: tmp_dir} do
+      start_supervisor(tmp_dir)
+
+      assert {:error, %NotFoundError{resource: :repo}} = Mnemosyne.consolidate_tags("nonexistent")
+    end
+  end
+
   describe "decay_nodes/2" do
     test "accepts request without error", %{tmp_dir: tmp_dir} do
       start_supervisor(tmp_dir)

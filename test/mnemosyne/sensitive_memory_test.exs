@@ -418,6 +418,11 @@ defmodule Mnemosyne.SensitiveMemoryTest do
     assert {:error, _} = Mnemosyne.repair_graph(ctx.repo, opts)
   end
 
+  test "tag consolidation requires authorization on a protected repo", ctx do
+    assert {:ok, _} = open(ctx)
+    assert {:error, _} = Mnemosyne.consolidate_tags(ctx.repo, supervisor: ctx.sup)
+  end
+
   test "ingestion waits for protected maintenance instead of being overwritten by its snapshot",
        ctx do
     assert {:ok, store} = open(ctx)
