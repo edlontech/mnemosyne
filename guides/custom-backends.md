@@ -59,7 +59,7 @@ The query callbacks are:
 Database backends should implement these two callbacks so the cost of tag deduplication and recall does not grow with the repo:
 
 ```elixir
-@callback get_tags_by_match_keys([String.t()], state()) ::
+@callback get_tags_by_labels([String.t()], state()) ::
   {:ok, [Mnemosyne.Graph.Node.Tag.t()], state()} | {:error, Mnemosyne.Errors.error()}
 
 @callback get_nearest_nodes(
@@ -71,7 +71,7 @@ Database backends should implement these two callbacks so the cost of tag dedupl
 ) :: {:ok, [struct()], state()}
 ```
 
-`get_tags_by_match_keys/2` returns the stored Tags whose label or any alias has a `Mnemosyne.Pipeline.TagDeduplicator.match_key/1` in the given keys. Without it, every write loads every stored Tag.
+`get_tags_by_labels/2` returns the stored Tags whose label or any alias equals one of the given labels. `Mnemosyne.Pipeline.TagDeduplicator` normalizes labels before saving, so an exact comparison is enough. Without it, every write loads every stored Tag.
 
 `get_nearest_nodes/5` returns the nodes among `ids` whose type is in `node_types`, keeping at most `limit` nodes nearest (cosine) to each vector, without duplicates. Without it, recall loads every node linked from the Tags and Intents it routes through.
 

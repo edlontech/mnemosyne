@@ -3,15 +3,14 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   Deduplicates Tag nodes in a changeset against both the existing
   graph and other tags within the same batch.
 
-  Tags are matched by a normalized key: lowercase, with whitespace,
-  hyphens and underscores treated as one separator, and each word
-  singularized. The key is only used for matching;
-  the surviving tag keeps its original label. When a duplicate is found,
-  the new tag is removed and all links referencing it are rewritten to
-  point to the existing tag.
+  New tag labels are normalized with `normalize_label/1` before saving, so
+  tags match by exact label. When a duplicate is found, the new tag is
+  removed and all links referencing it are rewritten to point to the
+  existing tag.
 
   A stored tag also matches through its `aliases`, the labels of tags
-  that `Mnemosyne.Pipeline.TagConsolidator` merged into it.
+  that `Mnemosyne.Pipeline.TagConsolidator` merged into it. Tags stored
+  before normalization only match once the consolidator rewrites them.
   """
 
   alias Mnemosyne.Graph.Changeset
@@ -22,6 +21,7 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   @spec deduplicate(Changeset.t(), keyword()) :: {:ok, Changeset.t()} | {:error, term()}
   def deduplicate(%Changeset{} = changeset, opts) do
     {tags, other_nodes} = Enum.split_with(changeset.additions, &match?(%Tag{}, &1))
+    tags = Enum.map(tags, &%{&1 | label: normalize_label(&1.label)})
 
     if tags == [] do
       {:ok, changeset}
@@ -68,43 +68,34 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   end
 
   defp maybe_deduplicate_against_graph(kept_tags, rewrites, opts) do
-    keys = Enum.map(kept_tags, &match_key(&1.label))
+    labels = Enum.map(kept_tags, & &1.label)
 
-    with {:ok, graph_tags} <- fetch_graph_tags(keys, opts) do
+    with {:ok, graph_tags} <- fetch_graph_tags(labels, opts) do
       graph_lookup = build_graph_lookup(graph_tags)
       {:ok, deduplicate_against_graph(kept_tags, graph_lookup, rewrites)}
     end
   end
 
   @doc """
-  Returns the key two labels must share to count as the same tag.
+  Returns the stored form of a tag label.
 
-  Lowercases the label, treats whitespace, hyphens and underscores as one
-  separator, and singularizes each word longer than three characters.
+  Lowercases the label and treats whitespace, hyphens and underscores as one
+  separator.
   """
-  @spec match_key(String.t()) :: String.t()
-  def match_key(label) do
+  @spec normalize_label(String.t()) :: String.t()
+  def normalize_label(label) do
     label
     |> String.downcase()
     |> String.split(~r/[\s_-]+/u, trim: true)
-    |> Enum.map_join(" ", &singularize/1)
-  end
-
-  # Short words are left alone so acronyms such as "iOS" and "IO" stay apart.
-  # NOTE: Inflex still maps "https" to "http" and "nats" to "nat", and misses
-  # "caches"; add an exception list if such merges show up.
-  defp singularize(word) do
-    if String.length(word) > 3, do: Inflex.singularize(word), else: word
+    |> Enum.join(" ")
   end
 
   defp deduplicate_batch(tags) do
     {kept, rewrites, _seen} =
       Enum.reduce(tags, {[], %{}, %{}}, fn tag, {acc, rw, seen} ->
-        normalized = match_key(tag.label)
-
-        case Map.get(seen, normalized) do
+        case Map.get(seen, tag.label) do
           nil ->
-            {[tag | acc], rw, Map.put(seen, normalized, tag.id)}
+            {[tag | acc], rw, Map.put(seen, tag.label, tag.id)}
 
           existing_id ->
             {acc, Map.put(rw, tag.id, existing_id), seen}
@@ -114,14 +105,14 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     {Enum.reverse(kept), rewrites}
   end
 
-  # Backends without `get_tags_by_match_keys/2` return every stored tag;
+  # Backends without `get_tags_by_labels/2` return every stored tag;
   # `build_graph_lookup/1` ignores the ones that do not match.
-  defp fetch_graph_tags(keys, opts) do
+  defp fetch_graph_tags(labels, opts) do
     {backend_mod, backend_state} = Keyword.fetch!(opts, :backend)
 
     result =
-      if function_exported?(backend_mod, :get_tags_by_match_keys, 2) do
-        backend_mod.get_tags_by_match_keys(keys, backend_state)
+      if function_exported?(backend_mod, :get_tags_by_labels, 2) do
+        backend_mod.get_tags_by_labels(labels, backend_state)
       else
         backend_mod.get_nodes_by_type([:tag], backend_state)
       end
@@ -136,17 +127,15 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   # Tags stored before `aliases` existed may lack the key.
   defp build_graph_lookup(graph_tags) do
     aliases =
-      for tag <- graph_tags, label <- Map.get(tag, :aliases, []), do: {match_key(label), tag.id}
+      for tag <- graph_tags, label <- Map.get(tag, :aliases, []), do: {label, tag.id}
 
-    labels = Enum.map(graph_tags, &{match_key(&1.label), &1.id})
+    labels = Enum.map(graph_tags, &{&1.label, &1.id})
     Map.new(aliases ++ labels)
   end
 
   defp deduplicate_against_graph(kept_tags, graph_lookup, rewrites) do
     Enum.reduce(kept_tags, rewrites, fn tag, acc ->
-      normalized = match_key(tag.label)
-
-      case Map.get(graph_lookup, normalized) do
+      case Map.get(graph_lookup, tag.label) do
         nil -> acc
         existing_id -> Map.put(acc, tag.id, existing_id)
       end

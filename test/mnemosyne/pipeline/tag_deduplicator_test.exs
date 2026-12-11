@@ -105,37 +105,42 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
       Enum.map(result.additions, & &1.label)
     end
 
-    test "collapses plural and separator variants", %{opts: opts} do
+    test "collapses case and separator variants", %{opts: opts} do
       for labels <- [
-            ["feature flag", "feature flags"],
-            ["feature flag", "Feature-Flags"],
+            ["feature flag", "Feature-Flag"],
             ["feature flag", "feature_flag"],
             ["feature flag", "feature   flag"],
-            ["API", "APIs"],
-            ["query", "queries"],
-            ["branch", "branches"],
-            ["process", "processes"]
+            ["api", "API"]
           ] do
         assert surviving_labels(labels, opts) == [hd(labels)]
       end
     end
 
-    test "keeps short words and unrelated labels distinct", %{opts: opts} do
-      for labels <- [["IO", "iOS"], ["new", "news"], ["feature flag", "feature"]] do
+    test "stores the normalized label", %{opts: opts} do
+      assert surviving_labels(["  Feature-Flags "], opts) == ["feature flags"]
+    end
+
+    test "keeps plural, short-word and unrelated labels distinct", %{opts: opts} do
+      for labels <- [
+            ["io", "ios"],
+            ["new", "news"],
+            ["feature flag", "feature"],
+            ["feature flag", "feature flags"]
+          ] do
         assert surviving_labels(labels, opts) == labels
       end
     end
 
-    test "matches a plural against an existing singular graph tag", %{opts: opts} do
+    test "matches a variant against an existing normalized graph tag", %{opts: opts} do
       {InMemory, backend} = opts[:backend]
 
       {:ok, backend} =
         InMemory.apply_changeset(
-          %Changeset{additions: [make_tag("tag_existing", "feature flag")]},
+          %Changeset{additions: [make_tag("tag_existing", "feature flags")]},
           backend
         )
 
-      assert surviving_labels(["feature flags"], backend: {InMemory, backend}) == []
+      assert surviving_labels(["Feature-Flags"], backend: {InMemory, backend}) == []
     end
   end
 
@@ -154,17 +159,17 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
     end
 
     test "a new tag matching a stored alias resolves to the stored tag" do
-      stored = %Tag{id: "tag_mcp", label: "Model Context Protocol", aliases: ["MCP"]}
+      stored = %Tag{id: "tag_mcp", label: "model context protocol", aliases: ["mcp"]}
 
       assert {:ok, result} =
-               TagDeduplicator.deduplicate(linked_changeset("mcp"), backend_with([stored]))
+               TagDeduplicator.deduplicate(linked_changeset("MCP"), backend_with([stored]))
 
       assert Enum.filter(result.additions, &match?(%Tag{}, &1)) == []
       assert result.links == [{"tag_mcp", "sem_1", :membership}]
     end
 
-    test "alias matching uses the matching key" do
-      stored = %Tag{id: "tag_ff", label: "toggle", aliases: ["feature flag"]}
+    test "alias matching uses the normalized label" do
+      stored = %Tag{id: "tag_ff", label: "toggle", aliases: ["feature flags"]}
 
       assert {:ok, result} =
                TagDeduplicator.deduplicate(
@@ -179,12 +184,12 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
       # Ids chosen so either map insertion order would let the alias win by accident.
       for {label_id, alias_id} <- [{"tag_a", "tag_z"}, {"tag_z", "tag_a"}] do
         stored = [
-          %Tag{id: label_id, label: "John"},
-          %Tag{id: alias_id, label: "John Doe", aliases: ["John"]}
+          %Tag{id: label_id, label: "john"},
+          %Tag{id: alias_id, label: "john doe", aliases: ["john"]}
         ]
 
         assert {:ok, result} =
-                 TagDeduplicator.deduplicate(linked_changeset("john"), backend_with(stored))
+                 TagDeduplicator.deduplicate(linked_changeset("John"), backend_with(stored))
 
         assert result.links == [{label_id, "sem_1", :membership}]
       end
@@ -199,17 +204,17 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
       assert result.links == [{"tag_old", "sem_1", :membership}]
     end
 
-    test "match_key/1" do
-      assert TagDeduplicator.match_key("Feature-Flags") == "feature flag"
-      assert TagDeduplicator.match_key("  ") == ""
+    test "normalize_label/1" do
+      assert TagDeduplicator.normalize_label("Feature-Flags") == "feature flags"
+      assert TagDeduplicator.normalize_label("  ") == ""
     end
   end
 
   describe "deduplicate/2 against graph" do
     defmodule KeyLookupBackend do
       @moduledoc false
-      def get_tags_by_match_keys(keys, {pid, tags}) do
-        send(pid, {:keys, keys})
+      def get_tags_by_labels(labels, {pid, tags}) do
+        send(pid, {:labels, labels})
         {:ok, tags, {pid, tags}}
       end
 
@@ -217,8 +222,8 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
       def get_metadata(_ids, state), do: {:ok, %{}, state}
     end
 
-    test "asks a backend with get_tags_by_match_keys/2 only for the new tags' keys" do
-      stored = make_tag("tag_ff", "feature flag")
+    test "asks a backend with get_tags_by_labels/2 only for the new tags' labels" do
+      stored = make_tag("tag_ff", "feature flags")
 
       changeset =
         Changeset.new()
@@ -232,10 +237,10 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
                  backend: {KeyLookupBackend, {self(), [stored]}}
                )
 
-      assert_received {:keys, keys}
-      assert Enum.sort(keys) == ["feature flag", "rollout"]
+      assert_received {:labels, labels}
+      assert Enum.sort(labels) == ["feature flags", "rollouts"]
       assert result.links == [{"tag_ff", "sem_1", :membership}]
-      assert ["Rollouts"] = for(%Tag{label: label} <- result.additions, do: label)
+      assert ["rollouts"] = for(%Tag{label: label} <- result.additions, do: label)
     end
 
     test "reuses existing graph tag instead of creating new one" do

@@ -1302,7 +1302,7 @@ defmodule Mnemosyne.MemoryStoreTest do
 
       assert_eventually(
         match?(
-          [%Tag{id: "t2", aliases: ["MCP"]}],
+          [%Tag{id: "t2", aliases: ["mcp"]}],
           Graph.nodes_by_type(MemoryStore.get_graph(pid), :tag)
         )
       )

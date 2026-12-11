@@ -17,9 +17,10 @@ defmodule Mnemosyne.GraphBackend do
   - `find_candidates/6` - Query for nodes matching type/embedding/tag criteria.
   - `get_node/2` - Fetch a single node by ID.
   - `get_linked_nodes/3` - Fetch linked nodes, optionally filtered by edge type.
-  - `get_tags_by_match_keys/2` (optional) - Fetch the stored Tags whose label or
-    any alias has a `Mnemosyne.Pipeline.TagDeduplicator.match_key/1` in the given
-    keys. Without it, tag deduplication loads every stored Tag.
+  - `get_tags_by_labels/2` (optional) - Fetch the stored Tags whose label or
+    any alias equals one of the given labels, which
+    `Mnemosyne.Pipeline.TagDeduplicator` normalizes before saving.
+    Without it, tag deduplication loads every stored Tag.
   - `get_nearest_nodes/5` (optional) - Fetch the nodes among the given IDs and
     node types, at most `limit` nearest (cosine) to each vector. Without it,
     recall loads every node linked from the Tags and Intents it routes through.
@@ -95,7 +96,7 @@ defmodule Mnemosyne.GraphBackend do
   @callback get_nodes_by_type(node_types :: [atom()], state()) ::
               {:ok, [struct()], state()} | {:error, Mnemosyne.Errors.error()}
 
-  @callback get_tags_by_match_keys(keys :: [String.t()], state()) ::
+  @callback get_tags_by_labels(labels :: [String.t()], state()) ::
               {:ok, [Mnemosyne.Graph.Node.Tag.t()], state()} | {:error, Mnemosyne.Errors.error()}
 
   @callback get_nearest_nodes(
@@ -107,5 +108,5 @@ defmodule Mnemosyne.GraphBackend do
             ) ::
               {:ok, [struct()], state()}
 
-  @optional_callbacks get_tags_by_match_keys: 2, get_nearest_nodes: 5
+  @optional_callbacks get_tags_by_labels: 2, get_nearest_nodes: 5
 end

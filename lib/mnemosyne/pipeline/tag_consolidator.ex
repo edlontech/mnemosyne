@@ -5,7 +5,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
 
   Tags are compared inside one audience, in two phases:
 
-    * Tags with the same `Mnemosyne.Pipeline.TagDeduplicator.match_key/1`
+    * Tags with the same `Mnemosyne.Pipeline.TagDeduplicator.normalize_label/1`
       are the same tag by definition and are merged without a model call.
     * A tag whose words are a strict subset of a longer tag's words
       ("John" and "John Doe"), or that spells the initials of a longer tag
@@ -17,6 +17,9 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
   stored in the survivor's `aliases`, and the survivor is re-embedded
   from its label and aliases. `TagDeduplicator` resolves later tags
   against those aliases at write time.
+
+  Labels and aliases stored before `TagDeduplicator` normalized them are
+  rewritten to their normalized form, keeping their embedding.
   """
 
   require Logger
@@ -65,6 +68,8 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
          {:ok, all_meta, bs} <- backend_mod.get_metadata(Enum.map(tags, & &1.id), bs) do
       # Tags stored before `aliases` existed may lack the key.
       tags = Enum.map(tags, &Map.put_new(&1, :aliases, []))
+      originals = Map.new(tags, &{&1.id, &1})
+      tags = Enum.map(tags, &normalize_tag/1)
       propositions = Map.new(facts, &{&1.id, &1.proposition})
 
       rewrites =
@@ -79,7 +84,8 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
       tags_by_id = Map.new(tags, &{&1.id, &1})
 
       with {:ok, changed_survivors} <- rebuild_survivors(rewrites, tags_by_id, opts),
-           changeset = build_changeset(changed_survivors, rewrites, tags_by_id),
+           changed = changed_survivors ++ renamed(tags, originals, rewrites, changed_survivors),
+           changeset = build_changeset(changed, rewrites, tags_by_id),
            {:ok, bs} <- apply_if_nonempty(changeset, backend_mod, bs),
            {:ok, bs} <- update_if_nonempty(merge_metadata(rewrites, all_meta), backend_mod, bs),
            {:ok, bs} <- backend_mod.delete_nodes(loser_ids, bs),
@@ -97,6 +103,33 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
 
   defp audience(all_meta, id), do: all_meta |> Map.get(id, %{}) |> Map.get(:audience) || :repo
 
+  # A label that normalizes to nothing is kept as stored.
+  defp normalize_tag(tag) do
+    case TagDeduplicator.normalize_label(tag.label) do
+      "" ->
+        tag
+
+      label ->
+        aliases =
+          tag.aliases
+          |> Enum.map(&TagDeduplicator.normalize_label/1)
+          |> Enum.uniq()
+          |> Enum.reject(&(&1 in ["", label]))
+
+        %{tag | label: label, aliases: aliases}
+    end
+  end
+
+  # Tags changed only by `normalize_tag/1`, written back without re-embedding.
+  defp renamed(tags, originals, rewrites, changed_survivors) do
+    rewritten = MapSet.new(changed_survivors, & &1.id)
+
+    Enum.filter(tags, fn tag ->
+      not Map.has_key?(rewrites, tag.id) and not MapSet.member?(rewritten, tag.id) and
+        tag != Map.fetch!(originals, tag.id)
+    end)
+  end
+
   # Returns `%{loser_id => survivor_id}` for one audience. Tags without any
   # word in their key are left alone: an empty word list would be a subset of
   # every other tag.
@@ -104,7 +137,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     entries =
       tags
       |> Enum.map(fn tag ->
-        key = TagDeduplicator.match_key(tag.label)
+        key = TagDeduplicator.normalize_label(tag.label)
         %{tag: tag, key: key, tokens: String.split(key)}
       end)
       |> Enum.reject(&(&1.tokens == []))
@@ -238,11 +271,11 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
   end
 
   defp merged_aliases(survivor, losers) do
-    survivor_key = TagDeduplicator.match_key(survivor.label)
+    survivor_key = TagDeduplicator.normalize_label(survivor.label)
 
     (survivor.aliases ++ Enum.flat_map(losers, &[&1.label | &1.aliases]))
     |> Enum.uniq()
-    |> Enum.reject(&(TagDeduplicator.match_key(&1) == survivor_key))
+    |> Enum.reject(&(TagDeduplicator.normalize_label(&1) == survivor_key))
   end
 
   defp embed([], _opts), do: {:ok, []}

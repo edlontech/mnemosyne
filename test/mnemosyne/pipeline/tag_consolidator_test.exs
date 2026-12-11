@@ -99,7 +99,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
         backend(
           [
             tag("tag_a", "feature flag"),
-            tag("tag_b", "feature flags"),
+            tag("tag_b", "Feature-Flag"),
             fact("sem_1", "Feature flags gate the rollout"),
             fact("sem_2", "The feature flag defaults to off"),
             fact("sem_3", "Flags are stored in the config service")
@@ -114,8 +114,18 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
       assert {:ok, %{checked: 2, merged: 1, deleted: 1, deleted_ids: ["tag_a"]}, {InMemory, bs}} =
                consolidate(bs)
 
-      assert [%Tag{id: "tag_b", label: "feature flags", aliases: []} = survivor] = tags(bs)
+      assert [%Tag{id: "tag_b", label: "feature flag", aliases: []} = survivor] = tags(bs)
       assert survivor.links.membership == MapSet.new(["sem_1", "sem_2", "sem_3"])
+    end
+
+    test "rewrites stored labels and aliases to normalized form without re-embedding" do
+      forbid_model_calls()
+      bs = backend([tag("tag_ff", "Feature Flags", aliases: ["Toggles", "feature-flags"])])
+
+      assert {:ok, %{checked: 1, merged: 0}, {InMemory, bs}} = consolidate(bs)
+
+      assert [%Tag{label: "feature flags", aliases: ["toggles"], embedding: [0.1, 0.2]}] =
+               tags(bs)
     end
 
     test "ignores tags with an empty matching key" do
@@ -149,7 +159,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
       assert {:ok, %{checked: 2, merged: 1, deleted: 1, deleted_ids: ["tag_john"]},
               {InMemory, bs}} = consolidate(john_backend())
 
-      assert [%Tag{id: "tag_doe", label: "John Doe", aliases: ["John"]} = survivor] = tags(bs)
+      assert [%Tag{id: "tag_doe", label: "john doe", aliases: ["john"]} = survivor] = tags(bs)
       assert survivor.links.membership == MapSet.new(["sem_1", "sem_2"])
 
       assert_received {:merge_prompt, prompt}
@@ -172,7 +182,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
 
       assert {:ok, %{merged: 1}, {InMemory, bs}} = consolidate(bs)
 
-      assert [%Tag{id: "tag_full", aliases: ["MCP"]} = survivor] = tags(bs)
+      assert [%Tag{id: "tag_full", aliases: ["mcp"]} = survivor] = tags(bs)
       assert survivor.links.membership == MapSet.new(["sem_1"])
     end
 
@@ -184,8 +194,8 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
       assert length(tags(bs)) == 3
 
       assert_received {:merge_prompt, prompt}
-      assert prompt =~ ~s("John Doe")
-      assert prompt =~ ~s("John Smith")
+      assert prompt =~ ~s("john doe")
+      assert prompt =~ ~s("john smith")
       refute_received {:merge_prompt, _}
     end
 
@@ -214,7 +224,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
 
       assert {:ok, %{merged: 1}, _} = consolidate(bs)
       assert_received {:merge_prompt, prompt}
-      assert prompt =~ ~s|Short label: "John"\n  (no facts)|
+      assert prompt =~ ~s|Short label: "john"\n  (no facts)|
     end
 
     test "chains a key-equal merge into a judged merge" do
@@ -223,7 +233,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
       bs =
         backend(
           [
-            tag("tag_a", "Johns"),
+            tag("tag_a", "JOHN"),
             tag("tag_b", "John"),
             tag("tag_c", "John Doe"),
             fact("sem_1", "one"),
@@ -242,7 +252,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
 
       assert [%Tag{id: "tag_c"} = survivor] = tags(bs)
       assert survivor.links.membership == MapSet.new(["sem_1", "sem_2", "sem_3"])
-      assert Enum.sort(survivor.aliases) == ["John", "Johns"]
+      assert survivor.aliases == ["john"]
     end
 
     test "carries the loser's aliases over" do
@@ -255,7 +265,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
         ])
 
       assert {:ok, %{merged: 1}, {InMemory, bs}} = consolidate(bs)
-      assert [%Tag{id: "tag_full", aliases: ["MCP", "M.C.P."]}] = tags(bs)
+      assert [%Tag{id: "tag_full", aliases: ["mcp", "m.c.p."]}] = tags(bs)
     end
 
     test "tolerates stored tags without the aliases field" do
@@ -268,14 +278,14 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
         ])
 
       assert {:ok, %{merged: 1}, {InMemory, bs}} = consolidate(bs)
-      assert [%Tag{id: "tag_doe", aliases: ["John"]}] = tags(bs)
+      assert [%Tag{id: "tag_doe", aliases: ["john"]}] = tags(bs)
     end
 
     test "re-embeds the survivor with its aliases" do
       stub_match(1)
 
       stub(MockEmbedding, :embed_batch, fn texts, _opts ->
-        assert texts == ["John Doe, John"]
+        assert texts == ["john doe, john"]
         {:ok, %Embedding.Response{vectors: [[0.9, 0.8]], model: "test", usage: %{}}}
       end)
 
