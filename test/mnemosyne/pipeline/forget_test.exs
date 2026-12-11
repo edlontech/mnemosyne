@@ -90,6 +90,25 @@ defmodule Mnemosyne.Pipeline.ForgetTest do
              Forget.forget("source-a", backend: {InMemory, backend})
   end
 
+  test "only prunes orphans among the forgotten nodes' tags" do
+    changeset =
+      Changeset.new()
+      |> Changeset.add_node(semantic("sem_a"))
+      |> Changeset.add_node(tag("tag_a"))
+      |> Changeset.add_link("sem_a", "tag_a", :membership)
+
+    unrelated = Changeset.add_node(Changeset.new(), tag("unrelated_orphan"))
+
+    {:ok, backend} = InMemory.init([])
+    {:ok, backend} = InMemory.apply_changeset(unrelated, backend)
+    backend = commit(backend, "source-a", changeset)
+
+    assert {:ok, %{deleted_ids: ["sem_a", "tag_a"]}, {InMemory, backend}} =
+             Forget.forget("source-a", backend: {InMemory, backend})
+
+    assert {:ok, %Tag{}, _} = InMemory.get_node("unrelated_orphan", backend)
+  end
+
   test "returns not found for an unknown source" do
     {:ok, backend} = InMemory.init([])
 

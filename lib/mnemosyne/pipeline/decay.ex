@@ -72,12 +72,30 @@ defmodule Mnemosyne.Pipeline.Decay do
   @spec prune_orphaned_routing_nodes(module(), term()) ::
           {:ok, [String.t()], term()} | {:error, term()}
   def prune_orphaned_routing_nodes(backend_mod, bs) do
-    with {:ok, routing_nodes, bs} <- backend_mod.get_nodes_by_type([:tag, :intent], bs),
-         orphans =
-           routing_nodes
-           |> Enum.filter(&(NodeHelpers.all_linked_ids(&1) |> MapSet.size() == 0))
-           |> Enum.map(&NodeProtocol.id/1),
-         {:ok, bs} <- backend_mod.delete_nodes(orphans, bs),
+    with {:ok, routing_nodes, bs} <- backend_mod.get_nodes_by_type([:tag, :intent], bs) do
+      delete_orphans(routing_nodes, backend_mod, bs)
+    end
+  end
+
+  @doc """
+  Like `prune_orphaned_routing_nodes/2`, but only checks the nodes in
+  `candidate_ids`, so the cost follows the candidates instead of the repo size.
+  """
+  @spec prune_orphaned_routing_nodes(module(), term(), [String.t()]) ::
+          {:ok, [String.t()], term()} | {:error, term()}
+  def prune_orphaned_routing_nodes(backend_mod, bs, candidate_ids) do
+    {:ok, nodes, bs} = backend_mod.get_linked_nodes(candidate_ids, nil, bs)
+    routing_nodes = Enum.filter(nodes, &(NodeProtocol.node_type(&1) in [:tag, :intent]))
+    delete_orphans(routing_nodes, backend_mod, bs)
+  end
+
+  defp delete_orphans(routing_nodes, backend_mod, bs) do
+    orphans =
+      routing_nodes
+      |> Enum.filter(&(NodeHelpers.all_linked_ids(&1) |> MapSet.size() == 0))
+      |> Enum.map(&NodeProtocol.id/1)
+
+    with {:ok, bs} <- backend_mod.delete_nodes(orphans, bs),
          {:ok, bs} <- backend_mod.delete_metadata(orphans, bs) do
       {:ok, orphans, bs}
     end
