@@ -9,9 +9,14 @@ defmodule Mnemosyne.MemoryStore do
     validation and repair operations.
   - **Recall lane**: multiple concurrent retrieval+reasoning tasks (unchanged).
 
-  Write tasks return deltas applied to the GenServer's current backend state,
-  not a captured snapshot. Maintenance tasks return updated backend state and
-  are idempotent with respect to concurrent writes.
+  Changeset and node-deletion write tasks return deltas applied to the
+  GenServer's current backend state. Ingestion commits and forgets run their
+  backend work inside the write task against the state captured at dispatch,
+  and the store adopts the state they return, so a slow database write does
+  not block recalls. Maintenance tasks also return updated backend state.
+  For backends whose state holds the data (`InMemory`), a recall's access
+  metadata or a maintenance result that lands while such a task runs is
+  replaced by the task's state.
   """
   use GenServer
 
@@ -639,13 +644,9 @@ defmodule Mnemosyne.MemoryStore do
     task =
       Task.Supervisor.async_nolink(state.task_supervisor, fn ->
         with {:ok, merged_cs} <- merge_changeset(changeset, backend, pending.execution_opts) do
-          merged_cs =
-            Graph.Changeset.with_audience(
-              merged_cs,
-              Keyword.get(pending.execution_opts, :audience)
-            )
-
-          {:ok, {:commit_ingestion, source_id, digest, merged_cs}}
+          audience = Keyword.get(pending.execution_opts, :audience)
+          merged_cs = Graph.Changeset.with_audience(merged_cs, audience)
+          commit_ingestion_to_backend(source_id, digest, audience, merged_cs, backend)
         end
       end)
 
@@ -662,12 +663,25 @@ defmodule Mnemosyne.MemoryStore do
   end
 
   defp spawn_write_task({:forget, source_id, from}, state) do
+    backend = state.backend
+    metadata = ingestion_metadata(state, source_id)
+
     task =
       Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        {:ok, {:forget, source_id}}
+        Telemetry.span([:ingestion, :forget], metadata, fn -> run_forget(source_id, backend) end)
       end)
 
     {task.ref, {:forget, from}}
+  end
+
+  defp run_forget(source_id, backend) do
+    case Forget.forget(source_id, backend: backend) do
+      {:ok, result, backend} ->
+        {{:ok, {:forget, result, backend}}, %{deleted: length(result.deleted_ids)}}
+
+      {:error, _} = error ->
+        {error, %{}}
+    end
   end
 
   defp merge_changeset(changeset, backend, execution_opts) do
@@ -695,14 +709,18 @@ defmodule Mnemosyne.MemoryStore do
       {{:ok, {:apply_changeset, merged_cs}}, {:apply_changeset, from}} ->
         apply_changeset_to_backend(merged_cs, from, state)
 
-      {{:ok, {:commit_ingestion, source_id, digest, merged_cs}}, {:commit_ingestion, source_id}} ->
-        commit_ingestion_to_backend(source_id, digest, merged_cs, state)
+      {{:ok, {:commit_ingestion, source_id, status, receipt, backend}},
+       {:commit_ingestion, source_id}} ->
+        complete_commit(source_id, status, receipt, backend, state)
 
       {{:ok, {:delete_nodes, node_ids}}, {:delete_nodes, from}} ->
         delete_nodes_from_backend(node_ids, from, state)
 
-      {{:ok, {:forget, source_id}}, {:forget, from}} ->
-        forget_from_backend(source_id, from, state)
+      {{:ok, {:forget, result, backend}}, {:forget, from}} ->
+        complete_forget(result, backend, from, state)
+
+      {{:error, %NotFoundError{}} = error, {:forget, from}} ->
+        reply_and_dispatch(from, error, state)
 
       {{:error, reason} = error, {:commit_ingestion, source_id}} ->
         Logger.error("Write task failed (commit_ingestion): #{inspect(reason)}")
@@ -715,8 +733,9 @@ defmodule Mnemosyne.MemoryStore do
     end
   end
 
-  defp commit_ingestion_to_backend(source_id, digest, merged_cs, state) do
-    {backend_mod, backend_state} = state.backend
+  # Runs inside the write task; the store adopts the returned backend state.
+  defp commit_ingestion_to_backend(source_id, digest, audience, merged_cs, backend) do
+    {backend_mod, backend_state} = backend
 
     receipt = %IngestionReceipt{
       source_id: source_id,
@@ -728,24 +747,24 @@ defmodule Mnemosyne.MemoryStore do
       source_id: source_id,
       payload_digest: digest,
       fingerprint_version: Ingestion.fingerprint_version(),
-      audience: Keyword.get(state.pending_ingestions[source_id].execution_opts, :audience),
+      audience: audience,
       receipt: receipt
     }
 
     case backend_mod.commit_ingestion(record, merged_cs, backend_state) do
-      {:ok, :inserted, authoritative_receipt, final_bs} ->
-        new_state = Map.put(state, :backend, {backend_mod, final_bs})
-        notify_ingestion_success(authoritative_receipt, new_state)
-        {:noreply, complete_committed_ingestion(source_id, authoritative_receipt, new_state)}
+      {:ok, status, authoritative_receipt, final_bs} ->
+        {:ok,
+         {:commit_ingestion, source_id, status, authoritative_receipt, {backend_mod, final_bs}}}
 
-      {:ok, :existing, authoritative_receipt, final_bs} ->
-        new_state = Map.put(state, :backend, {backend_mod, final_bs})
-        {:noreply, complete_committed_ingestion(source_id, authoritative_receipt, new_state)}
-
-      {:error, reason} = error ->
-        Logger.error("Backend commit_ingestion failed: #{inspect(reason)}")
-        {:noreply, fail_ingestion_and_dispatch(source_id, error, state)}
+      {:error, _reason} = error ->
+        error
     end
+  end
+
+  defp complete_commit(source_id, status, receipt, backend, state) do
+    new_state = %{state | backend: backend}
+    if status == :inserted, do: notify_ingestion_success(receipt, new_state)
+    {:noreply, complete_committed_ingestion(source_id, receipt, new_state)}
   end
 
   defp apply_changeset_to_backend(merged_cs, from, state) do
@@ -780,36 +799,15 @@ defmodule Mnemosyne.MemoryStore do
     end
   end
 
-  defp forget_from_backend(source_id, from, state) do
-    metadata = ingestion_metadata(state, source_id)
+  defp complete_forget(result, backend, from, state) do
+    Notifier.safe_notify(
+      state.notifier,
+      state.repo_id,
+      {:ingestion_forgotten, result, ingestion_metadata(state, result.source_id)}
+    )
 
-    result =
-      Telemetry.span([:ingestion, :forget], metadata, fn ->
-        case Forget.forget(source_id, backend: state.backend) do
-          {:ok, result, _backend} = ok -> {ok, %{deleted: length(result.deleted_ids)}}
-          {:error, _} = error -> {error, %{}}
-        end
-      end)
-
-    case result do
-      {:ok, result, backend} ->
-        Notifier.safe_notify(
-          state.notifier,
-          state.repo_id,
-          {:ingestion_forgotten, result, metadata}
-        )
-
-        GenServer.reply(from, {:ok, result})
-        {:noreply, dispatch_write(%{state | backend: backend})}
-
-      {:error, %NotFoundError{}} = error ->
-        reply_and_dispatch(from, error, state)
-
-      {:error, reason} = error ->
-        Logger.error("Backend forget failed: #{inspect(reason)}")
-        notify_write_failure(:forget, reason, state)
-        reply_and_dispatch(from, error, state)
-    end
+    GenServer.reply(from, {:ok, result})
+    {:noreply, dispatch_write(%{state | backend: backend})}
   end
 
   defp reply_and_dispatch(from, error, state) do

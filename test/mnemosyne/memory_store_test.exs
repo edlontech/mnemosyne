@@ -518,6 +518,35 @@ defmodule Mnemosyne.MemoryStoreTest do
       assert %Semantic{} = Graph.get_node(MemoryStore.get_graph(pid), "committed")
     end
 
+    test "commits in the write task while the store keeps serving calls", %{tmp_dir: tmp_dir} do
+      test_pid = self()
+      changeset = Changeset.add_node(Changeset.new(), make_semantic("committed", "Committed"))
+      stub(Ingestion, :run, fn _trajectory, _opts -> {:ok, changeset} end)
+
+      expect(InMemory, :commit_ingestion, fn record, final_changeset, backend_state ->
+        send(test_pid, {:commit_started, self()})
+
+        receive do
+          :allow_commit ->
+            Mimic.call_original(InMemory, :commit_ingestion, [
+              record,
+              final_changeset,
+              backend_state
+            ])
+        end
+      end)
+
+      pid = start_store(tmp_dir)
+      caller = start_ingest(pid, trajectory())
+      assert_receive {:commit_started, commit_owner}
+      refute commit_owner == pid
+      assert Graph.get_node(MemoryStore.get_graph(pid), "committed") == nil
+      send(commit_owner, :allow_commit)
+
+      assert {:ok, %IngestionReceipt{}} = Task.await(caller)
+      assert %Semantic{} = Graph.get_node(MemoryStore.get_graph(pid), "committed")
+    end
+
     test "propagates backend read errors to joined callers and allows retry", %{
       tmp_dir: tmp_dir
     } do
@@ -811,6 +840,33 @@ defmodule Mnemosyne.MemoryStoreTest do
 
       assert {:ok, %IngestionReceipt{node_ids: ["fact-2"]}} =
                MemoryStore.ingest(pid, trajectory())
+    end
+
+    test "forgets in the write task while the store keeps serving calls", %{tmp_dir: tmp_dir} do
+      test_pid = self()
+      changeset = Changeset.add_node(Changeset.new(), make_semantic("fact-1", "First fact"))
+      stub(Ingestion, :run, fn _trajectory, _opts -> {:ok, changeset} end)
+
+      pid = start_store(tmp_dir)
+      assert {:ok, _receipt} = MemoryStore.ingest(pid, trajectory())
+
+      expect(InMemory, :delete_ingestion, fn source_id, backend_state ->
+        send(test_pid, {:forget_started, self()})
+
+        receive do
+          :allow_forget ->
+            Mimic.call_original(InMemory, :delete_ingestion, [source_id, backend_state])
+        end
+      end)
+
+      forget = Task.async(fn -> MemoryStore.forget(pid, "source-1") end)
+      assert_receive {:forget_started, forget_owner}
+      refute forget_owner == pid
+      assert %Semantic{} = Graph.get_node(MemoryStore.get_graph(pid), "fact-1")
+      send(forget_owner, :allow_forget)
+
+      assert {:ok, %{deleted_ids: ["fact-1"]}} = Task.await(forget)
+      assert Graph.get_node(MemoryStore.get_graph(pid), "fact-1") == nil
     end
 
     test "rejects forgetting a source whose ingestion is in flight", %{tmp_dir: tmp_dir} do
