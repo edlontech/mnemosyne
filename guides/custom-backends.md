@@ -54,6 +54,29 @@ The query callbacks are:
 
 `find_candidates/6` must derive relevance from the query embedding and tag embeddings, score with the configured value-function module and per-type parameters, then enforce each type's threshold and `top_k`. Read callbacks return state for interface uniformity, but callers may discard that returned state. Do not require read-side state mutation for correctness.
 
+## Optional Query Callbacks
+
+Database backends should implement these two callbacks so the cost of tag deduplication and recall does not grow with the repo:
+
+```elixir
+@callback get_tags_by_match_keys([String.t()], state()) ::
+  {:ok, [Mnemosyne.Graph.Node.Tag.t()], state()} | {:error, Mnemosyne.Errors.error()}
+
+@callback get_nearest_nodes(
+  ids :: [String.t()],
+  node_types :: [atom()],
+  vectors :: [[float()]],
+  limit :: pos_integer(),
+  state()
+) :: {:ok, [struct()], state()}
+```
+
+`get_tags_by_match_keys/2` returns the stored Tags whose label or any alias has a `Mnemosyne.Pipeline.TagDeduplicator.match_key/1` in the given keys. Without it, every write loads every stored Tag.
+
+`get_nearest_nodes/5` returns the nodes among `ids` whose type is in `node_types`, keeping at most `limit` nodes nearest (cosine) to each vector, without duplicates. Without it, recall loads every node linked from the Tags and Intents it routes through.
+
+The InMemory backend implements neither, because it already holds every node.
+
 ## Durable Ingestion Records
 
 The record type is:

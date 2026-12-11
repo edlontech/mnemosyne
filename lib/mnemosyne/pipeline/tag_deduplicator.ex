@@ -68,7 +68,9 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   end
 
   defp maybe_deduplicate_against_graph(kept_tags, rewrites, opts) do
-    with {:ok, graph_tags} <- fetch_graph_tags(opts) do
+    keys = Enum.map(kept_tags, &match_key(&1.label))
+
+    with {:ok, graph_tags} <- fetch_graph_tags(keys, opts) do
       graph_lookup = build_graph_lookup(graph_tags)
       {:ok, deduplicate_against_graph(kept_tags, graph_lookup, rewrites)}
     end
@@ -112,15 +114,21 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     {Enum.reverse(kept), rewrites}
   end
 
-  defp fetch_graph_tags(opts) do
+  # Backends without `get_tags_by_match_keys/2` return every stored tag;
+  # `build_graph_lookup/1` ignores the ones that do not match.
+  defp fetch_graph_tags(keys, opts) do
     {backend_mod, backend_state} = Keyword.fetch!(opts, :backend)
 
-    case backend_mod.get_nodes_by_type([:tag], backend_state) do
-      {:ok, tags, _state} ->
-        {:ok, tags}
+    result =
+      if function_exported?(backend_mod, :get_tags_by_match_keys, 2) do
+        backend_mod.get_tags_by_match_keys(keys, backend_state)
+      else
+        backend_mod.get_nodes_by_type([:tag], backend_state)
+      end
 
-      {:error, _reason} = error ->
-        error
+    case result do
+      {:ok, tags, _state} -> {:ok, tags}
+      {:error, _reason} = error -> error
     end
   end
 

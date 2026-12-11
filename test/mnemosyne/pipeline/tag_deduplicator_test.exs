@@ -206,6 +206,38 @@ defmodule Mnemosyne.Pipeline.TagDeduplicatorTest do
   end
 
   describe "deduplicate/2 against graph" do
+    defmodule KeyLookupBackend do
+      @moduledoc false
+      def get_tags_by_match_keys(keys, {pid, tags}) do
+        send(pid, {:keys, keys})
+        {:ok, tags, {pid, tags}}
+      end
+
+      def get_nodes_by_type(_types, _state), do: raise("must not load every tag")
+      def get_metadata(_ids, state), do: {:ok, %{}, state}
+    end
+
+    test "asks a backend with get_tags_by_match_keys/2 only for the new tags' keys" do
+      stored = make_tag("tag_ff", "feature flag")
+
+      changeset =
+        Changeset.new()
+        |> Changeset.add_node(make_tag("tag_new", "Feature-Flags"))
+        |> Changeset.add_node(make_tag("tag_other", "Rollouts"))
+        |> Changeset.add_node(make_semantic("sem_1"))
+        |> Changeset.add_link("tag_new", "sem_1", :membership)
+
+      assert {:ok, result} =
+               TagDeduplicator.deduplicate(changeset,
+                 backend: {KeyLookupBackend, {self(), [stored]}}
+               )
+
+      assert_received {:keys, keys}
+      assert Enum.sort(keys) == ["feature flag", "rollout"]
+      assert result.links == [{"tag_ff", "sem_1", :membership}]
+      assert ["Rollouts"] = for(%Tag{label: label} <- result.additions, do: label)
+    end
+
     test "reuses existing graph tag instead of creating new one" do
       existing_tag = make_tag("tag_existing", "database")
       new_tag = make_tag("tag_new", "Database")

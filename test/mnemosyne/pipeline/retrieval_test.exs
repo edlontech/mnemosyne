@@ -402,6 +402,42 @@ defmodule Mnemosyne.Pipeline.RetrievalTest do
       params: %{tag: %{threshold: 0.0, top_k: 10}, intent: %{threshold: 0.0, top_k: 10}}
     }
 
+    defmodule NearestBackend do
+      @moduledoc false
+      def get_linked_nodes(ids, type, {pid, state}) do
+        {:ok, nodes, _} = InMemory.get_linked_nodes(ids, type, state)
+        {:ok, nodes, {pid, state}}
+      end
+
+      def get_nearest_nodes(ids, types, vectors, limit, {pid, _state} = bs) do
+        send(pid, {:nearest, Enum.sort(ids), types, vectors, limit})
+        {:ok, [], bs}
+      end
+    end
+
+    test "asks a backend with get_nearest_nodes/5 for the nearest siblings only" do
+      graph = build_routing_test_graph()
+      backend = {NearestBackend, {self(), %InMemory{graph: graph}}}
+      candidates = [TaggedCandidate.from_hop_0(Graph.get_node(graph, "sem_pasta"), 0.9)]
+      query_vec = List.duplicate(0.1, 128)
+
+      assert [] ==
+               Retrieval.expand_through_routing_nodes(
+                 candidates,
+                 backend,
+                 MapSet.new(["sem_pasta"]),
+                 [:tag],
+                 query_vec,
+                 @routing_vf
+               )
+
+      assert_received {:nearest, ids, types, [^query_vec], 100}
+      assert "sem_risotto" in ids and "sem_sushi" in ids
+      refute "sem_pasta" in ids
+      refute :tag in types
+      assert :semantic in types
+    end
+
     test "discovers sibling semantic nodes through shared tags" do
       graph = build_routing_test_graph()
       backend = {InMemory, %InMemory{graph: graph}}

@@ -63,6 +63,7 @@ defmodule Mnemosyne.Pipeline.Retrieval do
 
   @default_max_hops 1
   @max_candidates_per_hop 100
+  @node_types [:episodic, :semantic, :procedural, :subgoal, :source, :tag, :intent]
   @provenance_decay 0.5
 
   @doc """
@@ -395,11 +396,25 @@ defmodule Mnemosyne.Pipeline.Retrieval do
       |> Enum.reject(&MapSet.member?(seen, &1))
       |> Enum.uniq()
 
-    {:ok, children, _bs} = mod.get_linked_nodes(child_ids, nil, bs)
+    vectors = [query_vector | tag_vectors]
 
-    children
-    |> Enum.filter(&(NodeProtocol.node_type(&1) in target_types))
-    |> score_nodes([query_vector | tag_vectors], value_fns)
+    backend
+    |> nearest_linked_nodes(child_ids, target_types, vectors)
+    |> score_nodes(vectors, value_fns)
+  end
+
+  # A hop's pool keeps the `@max_candidates_per_hop` nodes with the best
+  # similarity to any vector, so linked nodes outside the nearest that many to
+  # every vector can never reach it. Backends without `get_nearest_nodes/5`
+  # load every linked node instead.
+  defp nearest_linked_nodes({mod, bs}, ids, types, vectors) do
+    if function_exported?(mod, :get_nearest_nodes, 5) do
+      {:ok, nodes, _bs} = mod.get_nearest_nodes(ids, types, vectors, @max_candidates_per_hop, bs)
+      nodes
+    else
+      {:ok, nodes, _bs} = mod.get_linked_nodes(ids, nil, bs)
+      Enum.filter(nodes, &(NodeProtocol.node_type(&1) in types))
+    end
   end
 
   # Scores nodes by their best similarity to any of the given vectors and
@@ -503,11 +518,7 @@ defmodule Mnemosyne.Pipeline.Retrieval do
       |> Enum.reject(&MapSet.member?(seen_ids, &1))
       |> Enum.uniq()
 
-    {:ok, siblings, _bs} = mod.get_linked_nodes(sibling_ids, nil, bs)
-
-    Enum.reject(siblings, fn node ->
-      NodeProtocol.node_type(node) in routing_types
-    end)
+    nearest_linked_nodes(backend, sibling_ids, @node_types -- routing_types, [query_vector])
   end
 
   # In episodic mode, retrieval operates over the semantic graph and the
