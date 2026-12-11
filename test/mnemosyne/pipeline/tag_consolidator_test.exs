@@ -118,6 +118,45 @@ defmodule Mnemosyne.Pipeline.TagConsolidatorTest do
       assert survivor.links.membership == MapSet.new(["sem_1", "sem_2", "sem_3"])
     end
 
+    test "merges plural variants without an LLM call and keeps the plural as an alias" do
+      stub_llm({:error, :unexpected})
+
+      stub(MockEmbedding, :embed_batch, fn texts, _opts ->
+        assert texts == ["feature flag, feature flags"]
+        {:ok, %Embedding.Response{vectors: [[0.9, 0.8]], model: "test", usage: %{}}}
+      end)
+
+      bs =
+        backend(
+          [
+            tag("tag_a", "Feature Flags"),
+            tag("tag_b", "feature flag"),
+            fact("sem_1", "one"),
+            fact("sem_2", "two")
+          ],
+          [{"tag_b", "sem_1", :membership}, {"tag_b", "sem_2", :membership}]
+        )
+
+      assert {:ok, %{merged: 1, deleted_ids: ["tag_a"]}, {InMemory, bs}} = consolidate(bs)
+      assert [%Tag{id: "tag_b", aliases: ["feature flags"]}] = tags(bs)
+      refute_received {:merge_prompt, _}
+    end
+
+    test "keeps short words and uncountable plurals apart" do
+      forbid_model_calls()
+
+      bs =
+        backend([
+          tag("tag_io", "io"),
+          tag("tag_ios", "iOS"),
+          tag("tag_new", "new"),
+          tag("tag_news", "news")
+        ])
+
+      assert {:ok, %{checked: 4, merged: 0}, {InMemory, bs}} = consolidate(bs)
+      assert length(tags(bs)) == 4
+    end
+
     test "rewrites stored labels and aliases to normalized form without re-embedding" do
       forbid_model_calls()
       bs = backend([tag("tag_ff", "Feature Flags", aliases: ["Toggles", "feature-flags"])])

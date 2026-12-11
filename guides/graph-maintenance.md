@@ -8,9 +8,9 @@ Mnemosyne provides explicit operations for merging duplicate Tags, merging near-
 :ok = Mnemosyne.consolidate_tags("my-repo")
 ```
 
-Ingestion already reuses a Tag when a new label differs only by case, separators or plural form. Tag consolidation handles what that cannot: different labels for the same entity, and duplicates already in the graph. Tags are compared inside one audience, in two steps:
+Ingestion already reuses a Tag when a new label differs only by case or separators, or matches an alias. Tag consolidation handles what that cannot: plural forms, different labels for the same entity, and duplicates already in the graph. Tags are compared inside one audience, in two steps:
 
-- Tags whose labels differ only by case, separators or plural form are merged without a model call.
+- Tags whose labels differ only by case, separators or plural form are merged without a model call. Plurals are detected by singularizing each word longer than three characters with [Inflex](https://hex.pm/packages/inflex), so short acronyms such as "IO" and "iOS" stay apart.
 - A Tag whose words are a subset of a longer Tag ("John" and "John Doe"), or that spells its initials ("MCP" and "Model Context Protocol"), is sent to the LLM with all its candidates and up to three facts linked to each label. The LLM picks one candidate or none.
 
 The longer label survives. It receives the other Tag's links and metadata, stores the merged label in its `aliases`, and is re-embedded from its label and aliases. From then on, ingestion attaches that alias to the surviving Tag without an LLM call.

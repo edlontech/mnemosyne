@@ -5,8 +5,9 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
 
   Tags are compared inside one audience, in two phases:
 
-    * Tags with the same `Mnemosyne.Pipeline.TagDeduplicator.normalize_label/1`
-      are the same tag by definition and are merged without a model call.
+    * Tags whose labels differ only by case, separators or plural form are
+      the same tag by definition and are merged without a model call.
+      Words longer than three characters are singularized with `Inflex`.
     * A tag whose words are a strict subset of a longer tag's words
       ("John" and "John Doe"), or that spells the initials of a longer tag
       ("MCP" and "Model Context Protocol"), is submitted to the LLM with
@@ -137,7 +138,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     entries =
       tags
       |> Enum.map(fn tag ->
-        key = TagDeduplicator.normalize_label(tag.label)
+        key = match_key(tag.label)
         %{tag: tag, key: key, tokens: String.split(key)}
       end)
       |> Enum.reject(&(&1.tokens == []))
@@ -155,6 +156,20 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
       {loser_id, Map.get(judged, survivor_id, survivor_id)}
     end)
     |> Map.merge(judged)
+  end
+
+  # Short words are left alone so acronyms such as "iOS" and "IO" stay apart.
+  # NOTE: Inflex maps "https" to "http" and "nats" to "nat", and "caches" to
+  # "cach" (missing "cache"); add an exception list if such cases show up.
+  defp match_key(label) do
+    label
+    |> TagDeduplicator.normalize_label()
+    |> String.split()
+    |> Enum.map_join(" ", &singularize/1)
+  end
+
+  defp singularize(word) do
+    if String.length(word) > 3, do: Inflex.singularize(word), else: word
   end
 
   defp merge_equal_keys(entries) do
