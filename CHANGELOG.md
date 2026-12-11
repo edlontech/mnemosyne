@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.0](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.10.0...mnemosyne-v0.11.0) (2026-12-11)
+
+
+### Features
+
+* **graph-backend:** Added optional get_tags_by_match_keys/2 and get_nearest_nodes/5 so tag dedup and recall routing stop loading every node ([b1532eb](https://github.com/edlontech/mnemosyne/commit/b1532eb0790db3eb1b8ee1c695cfe04508e636b2))
+* **tag-consolidation:** Merged plural tag variants with Inflex without a model call ([08914e4](https://github.com/edlontech/mnemosyne/commit/08914e4151bb5c790b74840587996c21fd9f3ab6))
+* **tag-deduplication:** Normalized tag labels before saving and matched stored tags by exact label ([073c955](https://github.com/edlontech/mnemosyne/commit/073c9558641ca99b4caa12f3a59c2a345e7b830e))
+
+
+### Performance Improvements
+
+* **forget:** Fetched receipt nodes in one call and pruned orphans only among their neighbours ([5eb1019](https://github.com/edlontech/mnemosyne/commit/5eb1019eaa1034c83038b6e8e4523b62d332ffcc))
+* **memory-store:** Ran ingestion commits and forgets inside the write task ([8e41a15](https://github.com/edlontech/mnemosyne/commit/8e41a1567d6dd3797dcbaf5f38506eeca3c34025))
+
 ## [0.10.0](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.9.0...mnemosyne-v0.10.0) (2026-12-09)
 
 
