@@ -24,6 +24,23 @@ defmodule Mnemosyne.GraphBackend do
   - `get_nearest_nodes/5` (optional) - Fetch the nodes among the given IDs and
     node types, at most `limit` nearest (cosine) to each vector. Without it,
     recall loads every node linked from the Tags and Intents it routes through.
+  - `record_access/3` (optional) - Atomically add one access at the given time
+    to the stored metadata of the given IDs, skipping IDs without metadata.
+    Without it, recall reads the metadata and writes back whole records.
+
+  ## Write ownership
+
+  Writes never merge intents or call models; intent similarity waits for
+  `Mnemosyne.Maintenance`. Backends that also implement
+  `Mnemosyne.MaintenanceBackend` own exact tag reuse: `apply_changeset/2` and
+  `commit_ingestion/3` receive changesets already normalized by
+  `Mnemosyne.Pipeline.TagDeduplicator.batch/1`, rewrite each new tag to the
+  stored tag owning its normalized label or alias in the same audience, and
+  persist the changeset metadata themselves; the store does not call
+  `update_metadata/2` afterwards. `commit_ingestion/3` returns the final receipt
+  without replaced IDs. Other backends receive changesets the store already
+  resolved, and their stored metadata is written again with `update_metadata/2`
+  after `apply_changeset/2`.
 
   Read callbacks (`find_candidates`, `get_node`, `get_linked_nodes`, `get_ingestion`)
   return state
@@ -108,5 +125,8 @@ defmodule Mnemosyne.GraphBackend do
             ) ::
               {:ok, [struct()], state()}
 
-  @optional_callbacks get_tags_by_labels: 2, get_nearest_nodes: 5
+  @callback record_access([String.t()], DateTime.t(), state()) ::
+              {:ok, state()} | {:error, Mnemosyne.Errors.error()}
+
+  @optional_callbacks get_tags_by_labels: 2, get_nearest_nodes: 5, record_access: 3
 end

@@ -224,9 +224,10 @@ defmodule Mnemosyne do
     * `:llm` - LLM adapter module overriding the repo default for this ingestion.
     * `:embedding` - Embedding adapter module overriding the repo default for this ingestion.
 
-  `:llm_opts` is passed through ingestion LLM stages where used. Per-call
-  `:embedding_opts` currently applies only to write-time intent merging; ordinary
+  `:llm_opts` is passed through ingestion LLM stages where used. Ordinary
   trajectory embedding calls use the selected config's embedding options.
+  Ingestion never merges intents or calls models after extraction; similar
+  intents are kept until `Mnemosyne.Maintenance.consolidate_intents/2` runs.
   """
   @spec ingest(String.t(), Trajectory.t(), keyword()) ::
           {:ok, IngestionReceipt.t()} | {:error, Mnemosyne.Errors.error()}

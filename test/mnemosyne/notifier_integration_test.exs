@@ -234,6 +234,7 @@ defmodule Mnemosyne.NotifierIngestionIntegrationTest do
   alias Mnemosyne.GraphBackends.Persistence.DETS
   alias Mnemosyne.MemoryStore
   alias Mnemosyne.Pipeline.Ingestion
+  alias Mnemosyne.TestLegacyBackend
   alias Mnemosyne.TestNotifier
   alias Mnemosyne.Trajectory
 
@@ -544,7 +545,7 @@ defmodule Mnemosyne.NotifierIngestionIntegrationTest do
       end
     end)
 
-    store = start_store(tmp_dir, repo_id: repo_id)
+    store = start_store(tmp_dir, repo_id: repo_id, backend: {TestLegacyBackend, []})
 
     assert {:error, ^read_error} = MemoryStore.ingest(store, trajectory(source_id: "read"))
     assert {:error, ^merge_error} = MemoryStore.ingest(store, trajectory(source_id: "merge"))
@@ -656,7 +657,7 @@ defmodule Mnemosyne.NotifierIngestionIntegrationTest do
         Mimic.call_original(InMemory, :get_nodes_by_type, [types, backend_state])
     end)
 
-    store = start_store(tmp_dir, repo_id: repo_id)
+    store = start_store(tmp_dir, repo_id: repo_id, backend: {TestLegacyBackend, []})
 
     assert {:error,
             %PipelineError{reason: {:task_crashed, {%RuntimeError{message: "merge boom"}, _}}}} =

@@ -51,7 +51,7 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
     :ok
   end
 
-  test "attributes direct changeset intent merging to apply_changeset" do
+  test "attributes deferred direct changeset intent merging to maintenance" do
     stub_successful_intent_merge()
 
     {supervisor, repo_id, labels} = start_repo()
@@ -63,6 +63,12 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
                intent_changeset("intent-new", "Handle request failures", merge_vector()),
                supervisor: supervisor
              )
+
+    assert_intents(supervisor, repo_id, ["intent-existing", "intent-new"])
+    refute_receive {:model_call, _, _, _}, 100
+
+    assert {:ok, %{merged: 1}} =
+             Mnemosyne.Maintenance.consolidate_intents(repo_id, supervisor: supervisor)
 
     events = collect_model_calls(2)
 
@@ -77,13 +83,16 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
              measurements.total_cost == 0.1 and
                metadata.repo_id == repo_id and
                metadata.labels == labels and
-               metadata.operation == :apply_changeset and
+               metadata.operation == :consolidate_intents and
                metadata.source_id == nil and
                metadata.status == :ok
            end)
+
+    refute_receive {:model_call, _, _, _}, 100
+    assert_intents(supervisor, repo_id, ["intent-existing"])
   end
 
-  test "preserves ingestion attribution through write-time intent merging" do
+  test "defers ingested intent merging to maintenance attribution" do
     stub_successful_intent_merge()
 
     {supervisor, repo_id, labels} = start_repo()
@@ -109,14 +118,19 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
 
     assert {:ok, receipt} = Mnemosyne.ingest(repo_id, trajectory, supervisor: supervisor)
     assert receipt.source_id == source_id
+    assert receipt.node_ids == ["intent-ingested"]
+    refute_receive {:model_call, _, _, _}, 100
+
+    assert {:ok, %{merged: 1}} =
+             Mnemosyne.Maintenance.consolidate_intents(repo_id, supervisor: supervisor)
 
     events = collect_model_calls(2)
 
     assert Enum.all?(events, fn {_measurements, metadata} ->
              metadata.repo_id == repo_id and
                metadata.labels == labels and
-               metadata.operation == :ingest and
-               metadata.source_id == source_id and
+               metadata.operation == :consolidate_intents and
+               metadata.source_id == nil and
                metadata.step == :merge_intent
            end)
   end
@@ -154,7 +168,7 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
     )
   end
 
-  test "emits an error record and preserves intent fallback on adapter failure" do
+  test "emits an error record and keeps both intents on adapter failure" do
     stub(Mnemosyne.MockLLM, :chat_structured, fn _messages, _schema, _opts ->
       {:error, :llm_unavailable}
     end)
@@ -169,19 +183,20 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
                supervisor: supervisor
              )
 
+    assert_intents(supervisor, repo_id, ["intent-existing", "intent-new"])
+    refute_receive {:model_call, _, _, _}, 100
+
+    assert {:error, _} =
+             Mnemosyne.Maintenance.consolidate_intents(repo_id, supervisor: supervisor)
+
     assert [{%{}, metadata}] = collect_model_calls(1)
     assert metadata.status == :error
-    assert metadata.operation == :apply_changeset
+    assert metadata.operation == :consolidate_intents
     assert metadata.repo_id == repo_id
     assert metadata.labels == labels
     assert metadata.step == :merge_intent
 
-    assert_eventually(
-      match?(
-        {:ok, [%Intent{id: "intent-existing"}]},
-        Mnemosyne.get_nodes_by_type(repo_id, [:intent], supervisor: supervisor)
-      )
-    )
+    assert_intents(supervisor, repo_id, ["intent-existing", "intent-new"])
   end
 
   test "emits an error record and keeps semantic nodes when embedding fails" do
@@ -338,6 +353,20 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
         Mnemosyne.get_nodes_by_type(repo_id, [:semantic], supervisor: supervisor)
       )
     )
+  end
+
+  defp assert_intents(supervisor, repo_id, ids) do
+    assert_eventually(
+      match?(
+        {:ok, intents} when length(intents) == length(ids),
+        Mnemosyne.get_nodes_by_type(repo_id, [:intent], supervisor: supervisor)
+      )
+    )
+
+    assert {:ok, intents} =
+             Mnemosyne.get_nodes_by_type(repo_id, [:intent], supervisor: supervisor)
+
+    assert Enum.sort(Enum.map(intents, & &1.id)) == ids
   end
 
   defp merge_vector, do: [0.88, :math.sqrt(1.0 - 0.88 * 0.88)]

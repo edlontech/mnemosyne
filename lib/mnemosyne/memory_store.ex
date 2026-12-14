@@ -13,6 +13,10 @@ defmodule Mnemosyne.MemoryStore do
   maintenance can return whole backend states, so they hold the write lane
   until adoption. Recall access updates and individual incremental maintenance
   callbacks use the same lane. Incremental model decisions never hold it.
+
+  Writes never call models. Intent similarity waits for maintenance. Backends
+  implementing `Mnemosyne.MaintenanceBackend` resolve stored tag owners inside
+  their commit; for other backends the store reuses exact tags before writing.
   """
   use GenServer
 
@@ -37,7 +41,6 @@ defmodule Mnemosyne.MemoryStore do
   alias Mnemosyne.Pipeline.Forget
   alias Mnemosyne.Pipeline.GraphRepair
   alias Mnemosyne.Pipeline.Ingestion
-  alias Mnemosyne.Pipeline.IntentMerger
   alias Mnemosyne.Pipeline.Reasoning
   alias Mnemosyne.Pipeline.RecallResult
   alias Mnemosyne.Pipeline.Retrieval
@@ -688,22 +691,11 @@ defmodule Mnemosyne.MemoryStore do
 
   defp spawn_write_task({:apply_changeset, changeset, from}, state) do
     backend = state.backend
-
-    execution_opts =
-      Keyword.put(
-        [
-          repo_id: state.repo_id,
-          llm: state.llm,
-          embedding: state.embedding,
-          config: state.config
-        ],
-        :model_context,
-        model_context(state, :apply_changeset)
-      )
+    opts = [repo_id: state.repo_id]
 
     task =
       Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        with {:ok, merged_cs} <- merge_changeset(changeset, backend, execution_opts) do
+        with {:ok, merged_cs} <- deduplicate_tags(changeset, backend, opts) do
           {:ok, {:apply_changeset, merged_cs}}
         end
       end)
@@ -717,7 +709,7 @@ defmodule Mnemosyne.MemoryStore do
 
     task =
       Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        with {:ok, merged_cs} <- merge_changeset(changeset, backend, pending.execution_opts) do
+        with {:ok, merged_cs} <- deduplicate_tags(changeset, backend, pending.execution_opts) do
           audience = Keyword.get(pending.execution_opts, :audience)
           merged_cs = Graph.Changeset.with_audience(merged_cs, audience)
           commit_ingestion_to_backend(source_id, digest, audience, merged_cs, backend)
@@ -758,22 +750,20 @@ defmodule Mnemosyne.MemoryStore do
     end
   end
 
-  defp merge_changeset(changeset, backend, execution_opts) do
-    scoped_backend =
-      if Keyword.get(execution_opts, :access_control) do
-        View.scope(backend, Keyword.fetch!(execution_opts, :audience))
-      else
-        {:ok, backend}
+  defp deduplicate_tags(changeset, {module, _} = backend, opts) do
+    owners =
+      cond do
+        capable?(module) -> {:ok, nil}
+        Keyword.get(opts, :access_control) -> View.scope(backend, Keyword.fetch!(opts, :audience))
+        true -> {:ok, backend}
       end
 
-    with {:ok, backend} <- scoped_backend do
-      merge_opts = Keyword.put(execution_opts, :backend, backend)
-
-      with {:ok, deduped_cs} <- TagDeduplicator.deduplicate(changeset, merge_opts) do
-        IntentMerger.merge(deduped_cs, merge_opts)
-      end
+    with {:ok, owners} <- owners do
+      TagDeduplicator.deduplicate(changeset, Keyword.put(opts, :backend, owners))
     end
   end
+
+  defp capable?(module), do: MaintenanceBackend.execution(module) != :unsupported
 
   defp handle_write_complete(ref, result, state) do
     Process.demonitor(ref, [:flush])
@@ -1448,31 +1438,36 @@ defmodule Mnemosyne.MemoryStore do
     end
   end
 
-  defp maybe_update_metadata(_backend_mod, metadata, bs) when map_size(metadata) == 0,
-    do: {:ok, bs}
-
-  defp maybe_update_metadata(backend_mod, metadata, bs),
-    do: backend_mod.update_metadata(metadata, bs)
-
-  defp update_access_metadata(node_ids, {backend_mod, backend_state}) do
-    do_update_access_metadata(node_ids, backend_mod, backend_state)
+  # Capable backends already persisted the metadata in apply_changeset/2.
+  defp maybe_update_metadata(backend_mod, metadata, bs) do
+    if map_size(metadata) == 0 or capable?(backend_mod),
+      do: {:ok, bs},
+      else: backend_mod.update_metadata(metadata, bs)
   end
 
-  defp do_update_access_metadata([], backend_mod, backend_state),
-    do: {backend_mod, backend_state}
+  defp update_access_metadata([], backend), do: backend
 
-  defp do_update_access_metadata(ids, backend_mod, backend_state) do
-    with {:ok, current_meta, bs} <- backend_mod.get_metadata(ids, backend_state),
-         updated_meta =
-           Map.new(current_meta, fn {id, meta} ->
-             {id, NodeMetadata.record_access(meta)}
-           end),
-         {:ok, bs} <- backend_mod.update_metadata(updated_meta, bs) do
-      {backend_mod, bs}
-    else
+  defp update_access_metadata(ids, {backend_mod, backend_state} = backend) do
+    case record_access(ids, backend_mod, backend_state) do
+      {:ok, bs} ->
+        {backend_mod, bs}
+
       {:error, reason} ->
         Logger.warning("Failed to update access metadata: #{inspect(reason)}")
-        {backend_mod, backend_state}
+        backend
+    end
+  end
+
+  defp record_access(ids, backend_mod, backend_state) do
+    if function_exported?(backend_mod, :record_access, 3),
+      do: backend_mod.record_access(ids, DateTime.utc_now(), backend_state),
+      else: rewrite_access(ids, backend_mod, backend_state)
+  end
+
+  defp rewrite_access(ids, backend_mod, backend_state) do
+    with {:ok, current, bs} <- backend_mod.get_metadata(ids, backend_state) do
+      updated = Map.new(current, fn {id, meta} -> {id, NodeMetadata.record_access(meta)} end)
+      backend_mod.update_metadata(updated, bs)
     end
   end
 

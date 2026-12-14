@@ -39,6 +39,7 @@ defmodule Mnemosyne.MemoryStoreTest do
   alias Mnemosyne.Pipeline.Retrieval
   alias Mnemosyne.Pipeline.SemanticConsolidator
   alias Mnemosyne.Pipeline.TagConsolidator
+  alias Mnemosyne.TestLegacyBackend
   alias Mnemosyne.Trajectory
 
   @moduletag :tmp_dir
@@ -202,7 +203,7 @@ defmodule Mnemosyne.MemoryStoreTest do
       assert %Semantic{} = Graph.get_node(MemoryStore.get_graph(pid), "ingested-1")
     end
 
-    test "uses first-admitted execution overrides for write-time intent merging", %{
+    test "uses first-admitted execution overrides and defers intent merging", %{
       tmp_dir: tmp_dir
     } do
       test_pid = self()
@@ -303,21 +304,16 @@ defmodule Mnemosyne.MemoryStoreTest do
 
       assert {:ok, receipt} = Task.await(first)
       assert_receive {^second_tag, {:ok, ^receipt}}
-      assert_receive {:write_intent_merge_opts, write_opts}
-      assert write_opts[:model_context] == expected_context
-      assert_receive {:override_llm_used, llm_opts}
-      assert_receive {:override_embedding_used, embedding_opts}
-      assert_receive {:intent_merge_metadata, %{repo_id: "override-repo"}}
+      assert Enum.sort(receipt.node_ids) == ["intent-new", "procedure-new"]
+      refute_received {:extraction_started, "write-options", _, _}
+      refute_received {:write_intent_merge_opts, _}
+      refute_received {:override_llm_used, _}
+      refute_received {:override_embedding_used, _}
+      refute_received {:intent_merge_metadata, _}
 
-      assert llm_opts[:model] == "override-llm"
-      assert llm_opts[:config_llm_opt]
-      assert llm_opts[:caller_llm_opt]
-      assert embedding_opts[:model] == "override-embedding"
-      assert embedding_opts[:config_embedding_opt]
-      assert embedding_opts[:caller_embedding_opt]
-
-      assert %Intent{description: "Merged by override"} =
-               Graph.get_node(MemoryStore.get_graph(pid), "intent-existing")
+      graph = MemoryStore.get_graph(pid)
+      assert %Intent{description: "Existing intent"} = Graph.get_node(graph, "intent-existing")
+      assert %Intent{description: "New intent"} = Graph.get_node(graph, "intent-new")
     end
 
     test "coalesces an equal pending source and rejects a conflicting payload", %{
@@ -582,7 +578,7 @@ defmodule Mnemosyne.MemoryStoreTest do
         end
       end)
 
-      pid = start_store(tmp_dir)
+      pid = start_store(tmp_dir, backend: {TestLegacyBackend, []})
       first = start_ingest(pid, trajectory())
       assert_receive :extraction_called
       assert_receive {:backend_read_started, read_worker}
@@ -619,19 +615,13 @@ defmodule Mnemosyne.MemoryStoreTest do
         {:ok, changeset}
       end)
 
-      stub(InMemory, :get_nodes_by_type, fn types, backend_state ->
-        if types == [:tag] do
-          send(test_pid, {:write_started, self()})
+      stub(InMemory, :commit_ingestion, fn _record, _changeset, _backend_state ->
+        send(test_pid, {:write_started, self()})
 
-          receive do
-            :continue_write -> :ok
-          end
+        receive do
+          :continue_write -> error
         end
-
-        Mimic.call_original(InMemory, :get_nodes_by_type, [types, backend_state])
       end)
-
-      stub(InMemory, :commit_ingestion, fn _record, _changeset, _backend_state -> error end)
 
       pid = start_store(tmp_dir)
       first = start_ingest(pid, trajectory())
@@ -723,27 +713,28 @@ defmodule Mnemosyne.MemoryStoreTest do
   end
 
   describe "apply_changeset/2" do
-    test "passes trusted direct changeset context to intent merging", %{tmp_dir: tmp_dir} do
+    test "keeps similar direct changeset intents without write-time merging", %{
+      tmp_dir: tmp_dir
+    } do
       test_pid = self()
-      labels = %{team: "memory"}
 
       stub(IntentMerger, :merge, fn changeset, opts ->
         send(test_pid, {:intent_merge_opts, opts})
         {:ok, changeset}
       end)
 
-      pid = start_store(tmp_dir, repo_id: "write-repo", telemetry_labels: labels)
-      changeset = Changeset.add_node(Changeset.new(), make_semantic("context-node", "Fact"))
+      pid = start_store(tmp_dir, repo_id: "write-repo", telemetry_labels: %{team: "memory"})
+
+      changeset =
+        Changeset.new()
+        |> Changeset.add_node(%Intent{id: "intent-a", description: "Same", embedding: [1.0, 0.0]})
+        |> Changeset.add_node(%Intent{id: "intent-b", description: "Same", embedding: [1.0, 0.0]})
 
       assert :ok = MemoryStore.apply_changeset(pid, changeset)
-      assert_receive {:intent_merge_opts, opts}
 
-      assert opts[:model_context] == %Context{
-               repo_id: "write-repo",
-               labels: labels,
-               operation: :apply_changeset,
-               source_id: nil
-             }
+      assert_eventually(match?([_, _], Graph.nodes_by_type(MemoryStore.get_graph(pid), :intent)))
+
+      refute_received {:intent_merge_opts, _}
     end
 
     test "updates graph and persists to storage", %{tmp_dir: tmp_dir} do

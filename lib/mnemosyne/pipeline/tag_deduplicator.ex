@@ -11,7 +11,9 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
 
   The work runs in two steps: `batch/1` collapses tags within the changeset
   without storage, and `resolve/3` rewrites the remaining tags to their
-  stored owners. `deduplicate/2` runs both against a backend.
+  stored owners. `deduplicate/2` runs both against a backend, or only
+  `batch/1` when given `backend: nil` because the backend resolves stored
+  owners in its own commit.
 
   A stored tag also matches through its `aliases`, the labels of tags
   that `Mnemosyne.Pipeline.TagConsolidator` merged into it. Tags stored
@@ -49,6 +51,11 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
 
   defp do_deduplicate(changeset, opts) do
     changeset = batch(changeset)
+
+    if Keyword.fetch!(opts, :backend), do: resolve_stored(changeset, opts), else: {:ok, changeset}
+  end
+
+  defp resolve_stored(changeset, opts) do
     labels = for %Tag{label: label} <- changeset.additions, do: label
 
     with {:ok, graph_tags} <- fetch_graph_tags(labels, opts),

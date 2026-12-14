@@ -177,11 +177,29 @@ defmodule Mnemosyne.MaintenanceTelemetryTest do
   end
 
   describe "intent_merger telemetry" do
-    test "emits start and stop events when intents present", %{tmp_dir: tmp_dir} do
+    test "emits merge telemetry from the maintenance batch, not the write", %{tmp_dir: tmp_dir} do
       attach_telemetry([:mnemosyne, :intent_merger, :merge, :start])
-      attach_telemetry([:mnemosyne, :intent_merger, :merge, :stop])
+      attach_telemetry([:mnemosyne, :maintenance, :batch, :start])
+      attach_telemetry([:mnemosyne, :maintenance, :batch, :stop])
 
-      store = start_store(tmp_dir)
+      supervisor = :"maint_tel_sup_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Mnemosyne.Supervisor,
+         name: supervisor,
+         config: build_config(),
+         llm: Mnemosyne.MockLLM,
+         embedding: Mnemosyne.MockEmbedding}
+      )
+
+      opts = [supervisor: supervisor]
+
+      {:ok, _} =
+        Mnemosyne.open_repo(
+          @test_repo_id,
+          opts ++
+            [backend: {InMemory, persistence: {DETS, path: Path.join(tmp_dir, "intents.dets")}}]
+        )
 
       intent = %Intent{
         id: "int_1",
@@ -205,19 +223,28 @@ defmodule Mnemosyne.MaintenanceTelemetryTest do
         }
       }
 
-      :ok = MemoryStore.apply_changeset(store, cs)
+      :ok = Mnemosyne.apply_changeset(@test_repo_id, cs, opts)
 
-      assert_receive {:telemetry, [:mnemosyne, :intent_merger, :merge, :start],
-                      %{monotonic_time: _}, %{repo_id: @test_repo_id, intent_count: 1}},
+      assert_eventually(
+        match?({:ok, %Intent{}}, Mnemosyne.get_node(@test_repo_id, "int_1", opts))
+      )
+
+      refute_receive {:telemetry, [:mnemosyne, :intent_merger, :merge, :start], _, _}, 100
+
+      assert {:ok, %{checked: 1}} = Mnemosyne.Maintenance.consolidate_intents(@test_repo_id, opts)
+
+      assert_receive {:telemetry, [:mnemosyne, :maintenance, :batch, :start],
+                      %{monotonic_time: _}, %{repo_id: @test_repo_id, operation: :intents}},
                      500
 
-      assert_receive {:telemetry, [:mnemosyne, :intent_merger, :merge, :stop], measurements,
-                      %{repo_id: @test_repo_id}},
+      assert_receive {:telemetry, [:mnemosyne, :maintenance, :batch, :stop], measurements,
+                      %{repo_id: @test_repo_id, operation: :intents, status: :ok}},
                      500
 
       assert is_integer(measurements.duration)
+      assert measurements.checked == 1
       assert is_integer(measurements.merged)
-      assert is_integer(measurements.rewrites)
+      assert is_integer(measurements.model_calls)
     end
 
     test "does not emit telemetry when no intents in changeset", %{tmp_dir: tmp_dir} do
