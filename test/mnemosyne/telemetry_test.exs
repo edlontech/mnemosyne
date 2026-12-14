@@ -41,6 +41,7 @@ defmodule Mnemosyne.TelemetryTest do
         [:mnemosyne, :retrieval, :hop_refinement],
         [:mnemosyne, :reasoning, :reason],
         [:mnemosyne, :tag_deduplicator, :deduplicate],
+        [:mnemosyne, :maintenance, :batch],
         [:mnemosyne, :decay, :prune],
         [:mnemosyne, :consolidator, :consolidate],
         [:mnemosyne, :tag_consolidator, :consolidate],

@@ -2,7 +2,7 @@ defmodule Mnemosyne.ModelCall.Context do
   @moduledoc "Trusted repository attribution for a model call."
 
   @enforce_keys [:repo_id, :operation]
-  defstruct [:repo_id, :operation, :source_id, labels: %{}]
+  defstruct [:repo_id, :operation, :source_id, :call_counter, labels: %{}]
 
   @type scalar_label :: String.t() | atom() | number() | boolean()
 
@@ -10,6 +10,7 @@ defmodule Mnemosyne.ModelCall.Context do
           repo_id: String.t(),
           operation: atom(),
           source_id: String.t() | nil,
+          call_counter: :counters.counters_ref() | nil,
           labels: %{optional(String.t() | atom()) => scalar_label()}
         }
 end
@@ -116,6 +117,8 @@ defmodule Mnemosyne.ModelCall do
       step: step,
       requested_model: Keyword.get(opts, :model)
     }
+
+    if context.call_counter, do: :counters.add(context.call_counter, 1, 1)
 
     Telemetry.span([:model, :call], metadata, fn ->
       result = fun.()
