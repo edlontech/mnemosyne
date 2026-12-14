@@ -578,9 +578,9 @@ defmodule Mnemosyne do
     end
   end
 
-  # -- Private --
-
-  defp lookup_repo(repo_id, opts) do
+  @doc false
+  @spec lookup_repo(String.t(), keyword()) :: {:ok, pid()} | {:error, NotFoundError.t()}
+  def lookup_repo(repo_id, opts) do
     sup_name = Keyword.get(opts, :supervisor, @default_sup)
     repo_registry = MneSupervisor.repo_registry_name(sup_name)
 

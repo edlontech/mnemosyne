@@ -9,14 +9,10 @@ defmodule Mnemosyne.MemoryStore do
     validation and repair operations.
   - **Recall lane**: multiple concurrent retrieval+reasoning tasks (unchanged).
 
-  Changeset and node-deletion write tasks return deltas applied to the
-  GenServer's current backend state. Ingestion commits and forgets run their
-  backend work inside the write task against the state captured at dispatch,
-  and the store adopts the state they return, so a slow database write does
-  not block recalls. Maintenance tasks also return updated backend state.
-  For backends whose state holds the data (`InMemory`), a recall's access
-  metadata or a maintenance result that lands while such a task runs is
-  replaced by the task's state.
+  Changeset and node-deletion tasks return deltas. Commits, forgets and legacy
+  maintenance can return whole backend states, so they hold the write lane
+  until adoption. Recall access updates and individual incremental maintenance
+  callbacks use the same lane. Incremental model decisions never hold it.
   """
   use GenServer
 
@@ -31,6 +27,8 @@ defmodule Mnemosyne.MemoryStore do
   alias Mnemosyne.Graph
   alias Mnemosyne.Graph.Node
   alias Mnemosyne.IngestionReceipt
+  alias Mnemosyne.Maintenance
+  alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.ModelCall.Context
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Notifier
@@ -226,6 +224,8 @@ defmodule Mnemosyne.MemoryStore do
         pending_ingestions: %{},
         ingestion_tasks: %{},
         pending_recalls: %{},
+        batch_tasks: %{},
+        batch_key: make_ref(),
         write_queue: :queue.new(),
         write_active: nil,
         maintenance_active: nil
@@ -277,6 +277,50 @@ defmodule Mnemosyne.MemoryStore do
       {:error, _} = error -> {:reply, error, state}
     end
   end
+
+  def handle_call({:maintenance_batch, op, opts}, from, state)
+      when op in [:tags, :intents, :semantics, :pending] do
+    {module, _} = state.backend
+
+    with {:ok, batch_opts} <- Maintenance.options(op, opts),
+         :ok <-
+           AccessControl.member(
+             state.access_control,
+             Keyword.get(opts, :authorization),
+             state.repo_id
+           ) do
+      case MaintenanceBackend.execution(module) do
+        :caller ->
+          execute = batch_execution(op, batch_opts, caller_dispatch(state.backend), state)
+          {:reply, {:caller, execute}, state}
+
+        :store when op == :pending ->
+          {:noreply, enqueue_or_dispatch_write({:batch_callback, :pending, [], from}, state)}
+
+        :store ->
+          dispatch = store_dispatch(self(), state.batch_key)
+          execute = batch_execution(op, batch_opts, dispatch, state)
+          task = Task.Supervisor.async_nolink(state.task_supervisor, execute)
+          {:noreply, put_in(state.batch_tasks[task.ref], from)}
+
+        :unsupported ->
+          {:reply, {:error, :unsupported_backend}, state}
+      end
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call({:maintenance_batch, _, _}, _from, state),
+    do: {:reply, {:error, :invalid_options}, state}
+
+  def handle_call({:batch_callback, key, name, args}, from, %{batch_key: key} = state)
+      when is_list(args) do
+    {:noreply, enqueue_or_dispatch_write({:batch_callback, name, args, from}, state)}
+  end
+
+  def handle_call({:batch_callback, _, _, _}, _from, state),
+    do: {:reply, {:error, :unauthorized_callback}, state}
 
   def handle_call({:delete_nodes, _ids}, _from, %{access_control: control} = state)
       when not is_nil(control) do
@@ -368,6 +412,9 @@ defmodule Mnemosyne.MemoryStore do
       match?({^ref, _}, state.maintenance_active) ->
         handle_maintenance_complete(ref, result, state)
 
+      Map.has_key?(state.batch_tasks, ref) ->
+        finish_batch(ref, result, state)
+
       Map.has_key?(state.ingestion_tasks, ref) ->
         handle_ingestion_complete(ref, result, state)
 
@@ -388,6 +435,13 @@ defmodule Mnemosyne.MemoryStore do
 
       match?({^ref, _}, state.maintenance_active) ->
         handle_maintenance_crash(ref, reason, state)
+
+      Map.has_key?(state.batch_tasks, ref) ->
+        finish_batch(
+          ref,
+          {:error, PipelineError.exception(reason: {:task_crashed, reason})},
+          state
+        )
 
       Map.has_key?(state.ingestion_tasks, ref) ->
         handle_ingestion_crash(ref, reason, state)
@@ -585,12 +639,11 @@ defmodule Mnemosyne.MemoryStore do
 
   defp enqueue_or_dispatch_write(operation, state) do
     new_state =
-      if state.write_active || (state.access_control && state.maintenance_active) do
+      if state.write_active || state.maintenance_active do
         queue = :queue.in(operation, state.write_queue)
         %{state | write_queue: queue}
       else
-        {ref, operation} = spawn_write_task(operation, state)
-        %{state | write_active: {ref, operation}}
+        start_write(operation, state)
       end
 
     emit_queue_telemetry(new_state, :enqueue)
@@ -601,8 +654,7 @@ defmodule Mnemosyne.MemoryStore do
     new_state =
       case :queue.out(state.write_queue) do
         {{:value, operation}, queue} ->
-          {ref, operation} = spawn_write_task(operation, state)
-          %{state | write_queue: queue, write_active: {ref, operation}}
+          start_write(operation, %{state | write_queue: queue, write_active: nil})
 
         {:empty, _queue} ->
           %{state | write_active: nil}
@@ -610,6 +662,28 @@ defmodule Mnemosyne.MemoryStore do
 
     emit_queue_telemetry(new_state, :dispatch)
     new_state
+  end
+
+  defp start_write({:record_access, ids}, state) do
+    dispatch_write(%{state | backend: update_access_metadata(ids, state.backend)})
+  end
+
+  defp start_write({:legacy_maintenance, operation, opts}, state) do
+    active = spawn_maintenance_task({operation, opts, nil}, state)
+    state = %{state | maintenance_active: active}
+    emit_queue_telemetry(state, :maintenance_start)
+    state
+  end
+
+  defp start_write({:batch_callback, name, args, from}, state) do
+    {reply, backend} = batch_callback(state.backend, name, args)
+    GenServer.reply(from, reply)
+    dispatch_write(%{state | backend: backend})
+  end
+
+  defp start_write(operation, state) do
+    {ref, operation} = spawn_write_task(operation, state)
+    %{state | write_active: {ref, operation}}
   end
 
   defp spawn_write_task({:apply_changeset, changeset, from}, state) do
@@ -881,6 +955,54 @@ defmodule Mnemosyne.MemoryStore do
 
   # -- Private: Maintenance Lane --
 
+  defp finish_batch(ref, reply, state) do
+    Process.demonitor(ref, [:flush])
+    {from, tasks} = Map.pop!(state.batch_tasks, ref)
+    GenServer.reply(from, reply)
+    {:noreply, %{state | batch_tasks: tasks}}
+  end
+
+  # Caller-owned backends persist changes themselves; the connection context is immutable.
+  defp caller_dispatch(backend) do
+    fn name, args -> elem(batch_callback(backend, name, args), 0) end
+  end
+
+  defp store_dispatch(store, key) do
+    fn name, args -> GenServer.call(store, {:batch_callback, key, name, args}, :infinity) end
+  end
+
+  defp batch_execution(:pending, _opts, dispatch, _state), do: fn -> dispatch.(:pending, []) end
+
+  defp batch_execution(op, opts, dispatch, state) do
+    operation = %{
+      tags: :consolidate_tags,
+      intents: :consolidate_intents,
+      semantics: :consolidate_semantics
+    }
+
+    context =
+      Map.merge(Map.take(state, [:config, :llm, :embedding]), %{
+        dispatch: dispatch,
+        model_context: model_context(state, Map.fetch!(operation, op))
+      })
+
+    fn -> Maintenance.run_batch(op, opts, context) end
+  end
+
+  @batch_callbacks MaintenanceBackend.behaviour_info(:callbacks) -- [maintenance_execution: 0]
+
+  defp batch_callback({module, bs} = backend, name, args) do
+    if {name, length(args) + 1} in @batch_callbacks do
+      case apply(module, name, args ++ [bs]) do
+        {:ok, value, updated} -> {{:ok, value}, {module, updated}}
+        {:ok, updated} -> {:ok, {module, updated}}
+        {:error, _} = error -> {error, backend}
+      end
+    else
+      {{:error, :invalid_callback}, backend}
+    end
+  end
+
   defp admit_maintenance(operation, opts, state) do
     with :ok <-
            AccessControl.member(
@@ -902,10 +1024,7 @@ defmodule Mnemosyne.MemoryStore do
           {:ok, state}
 
         true ->
-          {ref, operation} = spawn_maintenance_task({operation, opts, nil}, state)
-          state = %{state | maintenance_active: {ref, operation}}
-          emit_queue_telemetry(state, :maintenance_start)
-          {:ok, state}
+          {:ok, enqueue_or_dispatch_write({:legacy_maintenance, operation, opts}, state)}
       end
     end
   end
@@ -1064,7 +1183,7 @@ defmodule Mnemosyne.MemoryStore do
           %{state | maintenance_active: nil}
       end
 
-    new_state = if state.access_control, do: dispatch_write(new_state), else: new_state
+    new_state = dispatch_write(new_state)
     emit_queue_telemetry(new_state, :maintenance_complete)
     {:noreply, new_state}
   end
@@ -1080,7 +1199,7 @@ defmodule Mnemosyne.MemoryStore do
     end
 
     new_state = %{state | maintenance_active: nil}
-    new_state = if state.access_control, do: dispatch_write(new_state), else: new_state
+    new_state = dispatch_write(new_state)
     emit_queue_telemetry(new_state, :maintenance_complete)
     {:noreply, new_state}
   end
@@ -1143,8 +1262,8 @@ defmodule Mnemosyne.MemoryStore do
 
         GenServer.reply(from, {:ok, recall_result})
 
-        backend = update_access_metadata(accessed_ids, state.backend)
-        {:noreply, %{state | pending_recalls: pending, backend: backend}}
+        state = %{state | pending_recalls: pending}
+        {:noreply, enqueue_or_dispatch_write({:record_access, accessed_ids}, state)}
 
       {:error, reason} ->
         Logger.warning("Recall failed for query #{inspect(query)}: #{inspect(reason)}")
