@@ -27,6 +27,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
 
   alias Mnemosyne.Config
   alias Mnemosyne.Embedding
+  alias Mnemosyne.Errors.Invalid.PromptError
   alias Mnemosyne.Graph.Changeset
   alias Mnemosyne.Graph.Node, as: NodeProtocol
   alias Mnemosyne.LLM
@@ -104,8 +105,13 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
 
   defp audience(all_meta, id), do: all_meta |> Map.get(id, %{}) |> Map.get(:audience) || :repo
 
-  # A label that normalizes to nothing is kept as stored.
-  defp normalize_tag(tag) do
+  @doc """
+  Normalizes the label and aliases of `tag`, dropping empty aliases and
+  aliases equal to the label. A label that normalizes to nothing is kept as
+  stored.
+  """
+  @spec normalize_tag(%{label: String.t(), aliases: [String.t()]}) :: map()
+  def normalize_tag(tag) do
     case TagKeys.normalize(tag.label) do
       "" ->
         tag
@@ -167,10 +173,19 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     end)
   end
 
-  # Most linked first, then oldest, then smallest id.
-  defp survivor_rank(%{tag: tag}) do
-    created = if tag.created_at, do: DateTime.to_unix(tag.created_at, :microsecond), else: 0
-    {-membership_count(tag), created, tag.id}
+  defp survivor_rank(%{tag: tag}),
+    do: survivor_rank(membership_count(tag), tag.created_at, tag.id)
+
+  @doc """
+  Returns the sort key of a tag competing to survive a merge: most linked
+  first, then oldest (an unknown creation time counts as oldest), then
+  smallest ID.
+  """
+  @spec survivor_rank(non_neg_integer(), DateTime.t() | nil, String.t()) ::
+          {integer(), integer(), String.t()}
+  def survivor_rank(membership_count, created_at, id) do
+    created = if created_at, do: DateTime.to_unix(created_at, :microsecond), else: 0
+    {-membership_count, created, id}
   end
 
   defp membership_count(tag), do: tag |> NodeProtocol.links(:membership) |> MapSet.size()
@@ -184,7 +199,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
       Enum.reduce(entries, {%{}, MapSet.new()}, fn entry, {rewrites, winners} = acc ->
         with false <- MapSet.member?(winners, entry.tag.id),
              [_ | _] = candidates <- candidates_for(entry, entries, rewrites),
-             {:match, winner} <- judge(entry, candidates, propositions, opts) do
+             {:match, winner} <- judge_entry(entry, candidates, propositions, opts) do
           {Map.put(rewrites, entry.tag.id, winner.tag.id), MapSet.put(winners, winner.tag.id)}
         else
           _ -> acc
@@ -202,33 +217,18 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     |> Enum.take(@max_candidates)
   end
 
-  defp judge(entry, candidates, propositions, opts) do
-    config = Keyword.fetch!(opts, :config)
+  defp judge_entry(entry, candidates, propositions, opts) do
+    prompt =
+      prompt(
+        prompt_entry(entry, propositions),
+        Enum.map(candidates, &prompt_entry(&1, propositions))
+      )
 
-    messages =
-      MergeTag.build_messages(%{
-        tag: prompt_entry(entry, propositions),
-        candidates: Enum.map(candidates, &prompt_entry(&1, propositions)),
-        overlay: Config.resolve_overlay(config, :merge_tag)
-      })
+    case judge(prompt, opts) do
+      {:ok, {:match, index}} ->
+        {:match, Enum.at(candidates, index - 1)}
 
-    with {:ok, %LLM.Response{content: content}} <-
-           ModelCall.chat_structured(
-             Keyword.get(opts, :model_context),
-             Keyword.fetch!(opts, :llm),
-             :merge_tag,
-             messages,
-             MergeTag.schema(),
-             Config.llm_opts(config, :merge_tag, [])
-           ),
-         {:ok, {:match, index}} <- MergeTag.parse_response(content),
-         %{} = winner <- Enum.at(candidates, index - 1) do
-      {:match, winner}
-    else
       {:ok, :none} ->
-        :none
-
-      nil ->
         :none
 
       error ->
@@ -242,9 +242,63 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
       tag
       |> NodeProtocol.links(:membership)
       |> Enum.flat_map(&List.wrap(Map.get(propositions, &1)))
-      |> Enum.take(@facts_per_label)
 
     %{label: tag.label, facts: facts}
+  end
+
+  @doc """
+  Returns the bounded inputs of a merge prompt: the short `tag` and the first
+  five ranked fuller `candidates`, each with at most three facts. Entries are
+  `%{label: String.t(), facts: [String.t()]}`.
+  """
+  @spec prompt(map(), [map()]) :: %{tag: map(), candidates: [map()]}
+  def prompt(tag, candidates) do
+    %{
+      tag: bounded_entry(tag),
+      candidates: candidates |> Enum.take(@max_candidates) |> Enum.map(&bounded_entry/1)
+    }
+  end
+
+  defp bounded_entry(entry),
+    do: %{label: entry.label, facts: Enum.take(entry.facts, @facts_per_label)}
+
+  @doc """
+  Asks the model whether the short tag of `prompt/2` names the same entity
+  as one of its candidates.
+
+  Returns `{:ok, {:match, index}}` with the 1-based candidate index,
+  `{:ok, :none}` when the model rejects every candidate, or `{:error, reason}`
+  when the call fails or the answer is malformed.
+  """
+  @spec judge(%{tag: map(), candidates: [map()]}, keyword()) ::
+          {:ok, {:match, pos_integer()} | :none} | {:error, term()}
+  def judge(%{tag: tag, candidates: candidates}, opts) do
+    config = Keyword.fetch!(opts, :config)
+
+    messages =
+      MergeTag.build_messages(%{
+        tag: tag,
+        candidates: candidates,
+        overlay: Config.resolve_overlay(config, :merge_tag)
+      })
+
+    with {:ok, %LLM.Response{content: content}} <-
+           ModelCall.chat_structured(
+             Keyword.get(opts, :model_context),
+             Keyword.fetch!(opts, :llm),
+             :merge_tag,
+             messages,
+             MergeTag.schema(),
+             Config.llm_opts(config, :merge_tag, [])
+           ) do
+      case MergeTag.parse_response(content) do
+        {:ok, {:match, index}} when index > length(candidates) ->
+          {:error, PromptError.exception(prompt: :merge_tag, reason: :invalid_match)}
+
+        parsed ->
+          parsed
+      end
+    end
   end
 
   # Survivors whose aliases changed, re-embedded from label plus aliases.
@@ -263,7 +317,12 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     embed(changed, opts)
   end
 
-  defp merged_aliases(survivor, losers) do
+  @doc """
+  Returns the survivor's aliases followed by each loser's label and aliases,
+  without duplicates or values that normalize to the survivor's label.
+  """
+  @spec merged_aliases(map(), [map()]) :: [String.t()]
+  def merged_aliases(survivor, losers) do
     survivor_key = TagKeys.normalize(survivor.label)
 
     (survivor.aliases ++ Enum.flat_map(losers, &[&1.label | &1.aliases]))
@@ -271,9 +330,14 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     |> Enum.reject(&(TagKeys.normalize(&1) == survivor_key))
   end
 
-  defp embed([], _opts), do: {:ok, []}
+  @doc """
+  Embeds each survivor from its label and aliases, returning the survivors
+  with `:embedding` set.
+  """
+  @spec embed([map()], keyword()) :: {:ok, [map()]} | {:error, term()}
+  def embed([], _opts), do: {:ok, []}
 
-  defp embed(survivors, opts) do
+  def embed(survivors, opts) do
     texts = Enum.map(survivors, &Enum.join([&1.label | &1.aliases], ", "))
 
     with {:ok, %Embedding.Response{vectors: vectors}} <-
@@ -284,7 +348,9 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
              texts,
              Config.embedding_opts(Keyword.fetch!(opts, :config))
            ) do
-      {:ok, Enum.zip_with(survivors, vectors, &%{&1 | embedding: &2})}
+      if length(vectors) == length(survivors),
+        do: {:ok, Enum.zip_with(survivors, vectors, &Map.put(&1, :embedding, &2))},
+        else: {:error, :invalid_embedding_response}
     end
   end
 

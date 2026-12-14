@@ -211,14 +211,47 @@ defmodule Mnemosyne.Pipeline.IntentMerger do
   defp classify_match(nil, _config), do: :no_match
 
   defp classify_match({node, score}, config) do
+    case classify(score, config) do
+      :no_match -> :no_match
+      strategy -> {strategy, node}
+    end
+  end
+
+  @doc """
+  Classifies a raw cosine `score` against the configured thresholds:
+  `:identity` reuses the existing intent, `:merge` asks the model to
+  synthesize both descriptions.
+  """
+  @spec classify(float(), Config.t()) :: :identity | :merge | :no_match
+  def classify(score, config) do
     cond do
-      score >= config.intent_identity_threshold -> {:identity, node}
-      score >= config.intent_merge_threshold -> {:merge, node}
+      score >= config.intent_identity_threshold -> :identity
+      score >= config.intent_merge_threshold -> :merge
       true -> :no_match
     end
   end
 
   defp llm_merge(new_intent, %Intent{} = existing, opts) do
+    case synthesize(existing.description, new_intent.description, opts) do
+      {:ok, description, embedding} ->
+        {:ok, %Intent{existing | description: description, embedding: embedding}}
+
+      error ->
+        Logger.warning("intent merge failed, keeping new intent: #{inspect(error)}")
+        :error
+    end
+  end
+
+  @doc """
+  Asks the model to merge the `existing` and `new` intent descriptions and
+  embeds the result.
+
+  Returns `{:ok, description, embedding}` or `{:error, reason}` when a model
+  or embedding call fails or its answer is malformed.
+  """
+  @spec synthesize(String.t(), String.t(), keyword()) ::
+          {:ok, String.t(), [float()]} | {:error, term()}
+  def synthesize(existing, new, opts) do
     llm = Keyword.fetch!(opts, :llm)
     embedding = Keyword.fetch!(opts, :embedding)
     config = Keyword.fetch!(opts, :config)
@@ -226,8 +259,8 @@ defmodule Mnemosyne.Pipeline.IntentMerger do
 
     messages =
       MergePrompt.build_messages(%{
-        existing_intent: existing.description,
-        new_intent: new_intent.description,
+        existing_intent: existing,
+        new_intent: new,
         overlay: Config.resolve_overlay(config, :merge_intent)
       })
 
@@ -252,12 +285,10 @@ defmodule Mnemosyne.Pipeline.IntentMerger do
              [merged_desc],
              embedding_opts
            ) do
-      merged = %Intent{existing | description: merged_desc, embedding: new_embedding}
-      {:ok, merged}
+      {:ok, merged_desc, new_embedding}
     else
-      error ->
-        Logger.warning("intent merge failed, keeping new intent: #{inspect(error)}")
-        :error
+      {:error, _reason} = error -> error
+      {:ok, %{vectors: _}} -> {:error, :invalid_embedding_response}
     end
   end
 

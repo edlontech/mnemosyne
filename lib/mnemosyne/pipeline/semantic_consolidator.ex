@@ -61,15 +61,12 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
   def consolidate(opts) do
     {backend_mod, backend_state} = Keyword.fetch!(opts, :backend)
     config = Keyword.fetch!(opts, :config)
-    llm = Keyword.fetch!(opts, :llm)
-    embedding = Keyword.fetch!(opts, :embedding)
-    model_context = Keyword.get(opts, :model_context)
     threshold = Keyword.get(opts, :threshold, @default_threshold)
 
     with {:ok, sem_nodes, bs} <- backend_mod.get_nodes_by_type([:semantic], backend_state),
          sem_ids = Enum.map(sem_nodes, &NodeProtocol.id/1),
          {:ok, all_meta, bs} <- backend_mod.get_metadata(sem_ids, bs) do
-      params = semantic_params(config)
+      params = decay_params(config)
 
       candidate_pairs =
         sem_nodes
@@ -79,16 +76,7 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
         |> Enum.flat_map(fn {_audience, nodes} -> find_candidate_pairs(nodes, threshold) end)
 
       {merge_cs, meta_updates, loser_ids, merged_count} =
-        decide_merges(
-          candidate_pairs,
-          sem_nodes,
-          all_meta,
-          params,
-          model_context,
-          llm,
-          embedding,
-          config
-        )
+        decide_merges(candidate_pairs, sem_nodes, all_meta, params, opts)
 
       with {:ok, bs} <- apply_if_nonempty(merge_cs, backend_mod, bs),
            {:ok, bs} <- update_if_nonempty(meta_updates, backend_mod, bs),
@@ -109,7 +97,13 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
     end
   end
 
-  defp semantic_params(config) do
+  @doc "Returns the default similarity threshold for submitting a pair."
+  @spec default_threshold() :: float()
+  def default_threshold, do: @default_threshold
+
+  @doc "Returns the decay parameters used to pick the surviving node of a merge."
+  @spec decay_params(Config.t()) :: map()
+  def decay_params(config) do
     get_in(config.value_function, [:params, :semantic]) ||
       %{lambda: ValueFunction.default_recency_lambda(), k: 5, base_floor: 0.3, beta: 1.0}
   end
@@ -173,16 +167,7 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
     end
   end
 
-  defp decide_merges(
-         candidate_pairs,
-         sem_nodes,
-         all_meta,
-         params,
-         model_context,
-         llm,
-         embedding,
-         config
-       ) do
+  defp decide_merges(candidate_pairs, sem_nodes, all_meta, params, opts) do
     nodes_by_id = Map.new(sem_nodes, &{NodeProtocol.id(&1), &1})
 
     {merges, merge_map} =
@@ -190,15 +175,7 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
         node_a = Map.fetch!(nodes_by_id, id_a)
         node_b = Map.fetch!(nodes_by_id, id_b)
 
-        case llm_merge_decision(
-               node_a,
-               node_b,
-               all_meta,
-               model_context,
-               llm,
-               embedding,
-               config
-             ) do
+        case llm_merge_decision(node_a, node_b, all_meta, opts) do
           {:merge, statement, statement_embedding} ->
             {winner_id, loser_id} = pick_winner_loser(id_a, id_b, all_meta, params)
             winner = Map.fetch!(nodes_by_id, winner_id)
@@ -214,46 +191,13 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
     build_merge_ops(Enum.reverse(merges), merge_map, nodes_by_id, all_meta)
   end
 
-  defp llm_merge_decision(
-         node_a,
-         node_b,
-         all_meta,
-         model_context,
-         llm,
-         embedding,
-         config
-       ) do
+  defp llm_merge_decision(node_a, node_b, all_meta, opts) do
     {earlier, later} = order_by_creation(node_a, node_b, all_meta)
 
-    messages =
-      MergeSemantic.build_messages(%{
-        earlier: earlier.proposition,
-        later: later.proposition,
-        overlay: Config.resolve_overlay(config, :merge_semantic)
-      })
+    case judge(earlier.proposition, later.proposition, opts) do
+      {:ok, {:merge, statement, vector}} ->
+        {:merge, statement, vector}
 
-    llm_opts = Config.llm_opts(config, :merge_semantic, [])
-
-    with {:ok, %LLM.Response{content: content}} <-
-           ModelCall.chat_structured(
-             model_context,
-             llm,
-             :merge_semantic,
-             messages,
-             MergeSemantic.schema(),
-             llm_opts
-           ),
-         {:ok, {:merge, statement}} <- MergeSemantic.parse_response(content),
-         {:ok, %Embedding.Response{vectors: [vector | _]}} <-
-           ModelCall.embed(
-             model_context,
-             embedding,
-             :merge_semantic,
-             statement,
-             Config.embedding_opts(config)
-           ) do
-      {:merge, statement, vector}
-    else
       {:ok, :keep_both} ->
         :keep_both
 
@@ -263,7 +207,59 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
     end
   end
 
-  defp order_by_creation(node_a, node_b, all_meta) do
+  @doc """
+  Asks the model whether the `earlier` and `later` propositions should merge,
+  and embeds the merged statement when they should.
+
+  Returns `{:ok, {:merge, statement, embedding}}`, `{:ok, :keep_both}` when the
+  model keeps them apart, or `{:error, reason}` when a model or embedding call
+  fails or its answer is malformed.
+  """
+  @spec judge(String.t(), String.t(), keyword()) ::
+          {:ok, {:merge, String.t(), [float()]} | :keep_both} | {:error, term()}
+  def judge(earlier, later, opts) do
+    config = Keyword.fetch!(opts, :config)
+    model_context = Keyword.get(opts, :model_context)
+
+    messages =
+      MergeSemantic.build_messages(%{
+        earlier: earlier,
+        later: later,
+        overlay: Config.resolve_overlay(config, :merge_semantic)
+      })
+
+    with {:ok, %LLM.Response{content: content}} <-
+           ModelCall.chat_structured(
+             model_context,
+             Keyword.fetch!(opts, :llm),
+             :merge_semantic,
+             messages,
+             MergeSemantic.schema(),
+             Config.llm_opts(config, :merge_semantic, [])
+           ),
+         {:ok, {:merge, statement}} <- MergeSemantic.parse_response(content),
+         {:ok, %Embedding.Response{vectors: [vector | _]}} <-
+           ModelCall.embed(
+             model_context,
+             Keyword.fetch!(opts, :embedding),
+             :merge_semantic,
+             statement,
+             Config.embedding_opts(config)
+           ) do
+      {:ok, {:merge, statement, vector}}
+    else
+      {:ok, :keep_both} -> {:ok, :keep_both}
+      {:error, _reason} = error -> error
+      {:ok, %Embedding.Response{}} -> {:error, :invalid_embedding_response}
+    end
+  end
+
+  @doc """
+  Orders two semantic nodes oldest first by metadata creation time. A node
+  without metadata counts as created now; on a tie `node_a` comes first.
+  """
+  @spec order_by_creation(map(), map(), %{String.t() => NodeMetadata.t()}) :: {map(), map()}
+  def order_by_creation(node_a, node_b, all_meta) do
     created_a = creation_time(node_a, all_meta)
     created_b = creation_time(node_b, all_meta)
 
@@ -275,13 +271,18 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
   end
 
   defp creation_time(node, all_meta) do
-    case Map.get(all_meta, NodeProtocol.id(node)) do
+    case Map.get(all_meta, node.id) do
       %NodeMetadata{created_at: %DateTime{} = dt} -> dt
       _ -> DateTime.utc_now()
     end
   end
 
-  defp pick_winner_loser(id_a, id_b, all_meta, params) do
+  @doc """
+  Returns `{winner_id, loser_id}`: the node with the higher decay score
+  survives, `id_a` on a tie.
+  """
+  @spec pick_winner_loser(String.t(), String.t(), map(), map()) :: {String.t(), String.t()}
+  def pick_winner_loser(id_a, id_b, all_meta, params) do
     score_a = decay_score(Map.get(all_meta, id_a), params)
     score_b = decay_score(Map.get(all_meta, id_b), params)
     if score_a >= score_b, do: {id_a, id_b}, else: {id_b, id_a}
