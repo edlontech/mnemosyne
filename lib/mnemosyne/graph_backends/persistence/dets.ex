@@ -4,7 +4,12 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
 
   Stores nodes as `{node_id, node_struct}` records. Secondary indexes
   are rebuilt on load via `Graph.put_node/2`. Ingestion records are kept
-  separately as `{{:ingestion, source_id}, record}` rows.
+  separately as `{{:ingestion, source_id}, record}` rows. Maintenance work is
+  kept as `{{:work, subject_id}, entry}` rows plus a `{:work_version, version}`
+  marker, and never loaded as graph nodes.
+
+  DETS has no transactions. Each call writes its rows and then synchronizes,
+  so a crash between two calls can persist one without the other.
   """
 
   alias Mnemosyne.Graph
@@ -12,6 +17,7 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
   alias Mnemosyne.Graph.Node.Tag
 
   @default_path "mnemosyne.dets"
+  @work_version 1
 
   @doc "Opens the DETS file at the configured path, returning a handle map."
   @spec init(keyword()) :: {:ok, map()} | {:error, term()}
@@ -41,6 +47,12 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
 
           {{:ingestion, source_id}, record}, {g, m, i} ->
             {g, m, Map.put(i, source_id, record)}
+
+          {{:work, _id}, _entry}, acc ->
+            acc
+
+          {:work_version, _version}, acc ->
+            acc
 
           {_id, %Tag{} = tag}, {g, m, i} ->
             {Graph.put_node(g, Map.put_new(tag, :aliases, [])), m, i}
@@ -103,7 +115,7 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
     dead = MapSet.new(node_ids)
 
     with :ok <- strip_dead_refs(ref, dead),
-         :ok <- do_delete_nodes(node_ids, ref) do
+         :ok <- delete_keys(node_ids, ref) do
       :dets.sync(ref)
     end
   end
@@ -123,15 +135,65 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
   @doc "Removes metadata entries by node ID from DETS."
   @spec delete_metadata([String.t()], map()) :: :ok | {:error, term()}
   def delete_metadata(node_ids, %{ref: ref}) do
-    result =
-      Enum.reduce_while(node_ids, :ok, fn id, :ok ->
-        case :dets.delete(ref, {:meta, id}) do
-          :ok -> {:cont, :ok}
-          {:error, _} = error -> {:halt, error}
-        end
-      end)
+    with :ok <- delete_keys(Enum.map(node_ids, &{:meta, &1}), ref), do: :dets.sync(ref)
+  end
 
-    with :ok <- result, do: :dets.sync(ref)
+  @doc """
+  Reads maintenance work rows as `{subject_id, entry}` pairs.
+
+  Returns `{:ok, :legacy}` when the file has no work marker yet, so the caller
+  must seed work from the graph once with `seed_work/2`.
+  """
+  @spec load_work(map()) :: {:ok, :legacy | [{String.t(), map()}]} | {:error, term()}
+  def load_work(%{ref: ref}) do
+    case :dets.lookup(ref, :work_version) do
+      [] -> {:ok, :legacy}
+      [{:work_version, @work_version}] -> work_rows(ref)
+      [{:work_version, version}] -> {:error, {:unsupported_work_version, version}}
+      {:error, _} = error -> error
+    end
+  rescue
+    exception -> {:error, exception}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  @doc "Upserts and deletes work rows by subject ID, then synchronizes."
+  @spec save_work([{String.t(), map()}], [String.t()], map()) :: :ok | {:error, term()}
+  def save_work(entries, deleted_ids, %{ref: ref}) do
+    with :ok <- :dets.insert(ref, for({id, entry} <- entries, do: {{:work, id}, entry})),
+         :ok <- delete_keys(Enum.map(deleted_ids, &{:work, &1}), ref) do
+      :dets.sync(ref)
+    end
+  rescue
+    exception -> {:error, exception}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  @doc """
+  Writes the initial work rows of a legacy file, then the work marker.
+
+  The marker is written only after the rows are synchronized, so an interrupted
+  upgrade seeds again on the next load instead of losing work.
+  """
+  @spec seed_work([{String.t(), map()}], map()) :: :ok | {:error, term()}
+  def seed_work(entries, %{ref: ref} = state) do
+    with :ok <- save_work(entries, [], state),
+         :ok <- :dets.insert(ref, {:work_version, @work_version}) do
+      :dets.sync(ref)
+    end
+  rescue
+    exception -> {:error, exception}
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  defp work_rows(ref) do
+    case :dets.match(ref, {{:work, :"$1"}, :"$2"}) do
+      rows when is_list(rows) -> {:ok, Enum.map(rows, fn [id, entry] -> {id, entry} end)}
+      {:error, _} = error -> error
+    end
   end
 
   defp insert_metadata(entries, ref) do
@@ -182,9 +244,9 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETS do
     end
   end
 
-  defp do_delete_nodes(node_ids, ref) do
-    Enum.reduce_while(node_ids, :ok, fn id, :ok ->
-      case :dets.delete(ref, id) do
+  defp delete_keys(keys, ref) do
+    Enum.reduce_while(keys, :ok, fn key, :ok ->
+      case :dets.delete(ref, key) do
         :ok -> {:cont, :ok}
         {:error, _} = error -> {:halt, error}
       end
