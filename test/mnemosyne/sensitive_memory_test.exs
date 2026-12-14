@@ -1,5 +1,3 @@
-Mimic.copy(Mnemosyne.Pipeline.SemanticConsolidator)
-
 defmodule Mnemosyne.SensitiveMemoryTest.Backend do
   @moduledoc false
   alias Mnemosyne.GraphBackends.InMemory

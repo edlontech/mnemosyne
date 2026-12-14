@@ -1,5 +1,3 @@
-Mimic.copy(Mnemosyne.Pipeline.Retrieval)
-
 defmodule Mnemosyne.MaintenanceApiTest do
   use ExUnit.Case, async: false
   use Mimic

@@ -1,9 +1,3 @@
-Mimic.copy(Mnemosyne.Pipeline.IntentMerger)
-Mimic.copy(Mnemosyne.Pipeline.Reasoning)
-Mimic.copy(Mnemosyne.Pipeline.Retrieval)
-Mimic.copy(Mnemosyne.Pipeline.SemanticConsolidator)
-Mimic.copy(Mnemosyne.Pipeline.TagConsolidator)
-
 defmodule Mnemosyne.MemoryStoreTest do
   use ExUnit.Case, async: false
   use AssertEventually, timeout: 500, interval: 10

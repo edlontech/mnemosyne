@@ -1,5 +1,3 @@
-Mimic.copy(Mnemosyne.Pipeline.Retrieval)
-
 defmodule Mnemosyne.DeferredIngestionTest do
   use ExUnit.Case, async: false
   use AssertEventually, timeout: 1_000, interval: 10
