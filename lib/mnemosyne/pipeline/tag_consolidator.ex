@@ -33,7 +33,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
   alias Mnemosyne.ModelCall
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.Prompts.MergeTag
-  alias Mnemosyne.Pipeline.TagDeduplicator
+  alias Mnemosyne.Pipeline.TagKeys
 
   @max_candidates 5
   @facts_per_label 3
@@ -106,14 +106,14 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
 
   # A label that normalizes to nothing is kept as stored.
   defp normalize_tag(tag) do
-    case TagDeduplicator.normalize_label(tag.label) do
+    case TagKeys.normalize(tag.label) do
       "" ->
         tag
 
       label ->
         aliases =
           tag.aliases
-          |> Enum.map(&TagDeduplicator.normalize_label/1)
+          |> Enum.map(&TagKeys.normalize/1)
           |> Enum.uniq()
           |> Enum.reject(&(&1 in ["", label]))
 
@@ -138,7 +138,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
     entries =
       tags
       |> Enum.map(fn tag ->
-        key = match_key(tag.label)
+        key = TagKeys.singular(tag.label)
         %{tag: tag, key: key, tokens: String.split(key)}
       end)
       |> Enum.reject(&(&1.tokens == []))
@@ -156,20 +156,6 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
       {loser_id, Map.get(judged, survivor_id, survivor_id)}
     end)
     |> Map.merge(judged)
-  end
-
-  # Short words are left alone so acronyms such as "iOS" and "IO" stay apart.
-  # NOTE: Inflex maps "https" to "http" and "nats" to "nat", and "caches" to
-  # "cach" (missing "cache"); add an exception list if such cases show up.
-  defp match_key(label) do
-    label
-    |> TagDeduplicator.normalize_label()
-    |> String.split()
-    |> Enum.map_join(" ", &singularize/1)
-  end
-
-  defp singularize(word) do
-    if String.length(word) > 3, do: Inflex.singularize(word), else: word
   end
 
   defp merge_equal_keys(entries) do
@@ -211,18 +197,10 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
   defp candidates_for(entry, entries, rewrites) do
     entries
     |> Enum.reject(&Map.has_key?(rewrites, &1.tag.id))
-    |> Enum.filter(&candidate?(entry.tokens, &1.tokens))
+    |> Enum.filter(&TagKeys.candidate?(entry.tokens, &1.tokens))
     |> Enum.sort_by(&{-membership_count(&1.tag), &1.tag.id})
     |> Enum.take(@max_candidates)
   end
-
-  defp candidate?(short, long), do: strict_subset?(short, long) or initialism?(short, long)
-
-  defp strict_subset?(short, long), do: length(short) < length(long) and short -- long == []
-
-  # "mcp" against ["model", "context", "protocol"]
-  defp initialism?([word], [_, _ | _] = long), do: word == Enum.map_join(long, &String.first/1)
-  defp initialism?(_short, _long), do: false
 
   defp judge(entry, candidates, propositions, opts) do
     config = Keyword.fetch!(opts, :config)
@@ -286,11 +264,11 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
   end
 
   defp merged_aliases(survivor, losers) do
-    survivor_key = TagDeduplicator.normalize_label(survivor.label)
+    survivor_key = TagKeys.normalize(survivor.label)
 
     (survivor.aliases ++ Enum.flat_map(losers, &[&1.label | &1.aliases]))
     |> Enum.uniq()
-    |> Enum.reject(&(TagDeduplicator.normalize_label(&1) == survivor_key))
+    |> Enum.reject(&(TagKeys.normalize(&1) == survivor_key))
   end
 
   defp embed([], _opts), do: {:ok, []}

@@ -3,10 +3,15 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   Deduplicates Tag nodes in a changeset against both the existing
   graph and other tags within the same batch.
 
-  New tag labels are normalized with `normalize_label/1` before saving, so
-  tags match by exact label. When a duplicate is found, the new tag is
-  removed and all links referencing it are rewritten to point to the
-  existing tag.
+  New tag labels are normalized with `Mnemosyne.Pipeline.TagKeys.normalize/1`
+  before saving, so tags match by exact label. When a duplicate is found, the
+  new tag is removed, all links referencing it are rewritten to point to the
+  surviving tag, and its metadata is folded into the survivor's with
+  `Mnemosyne.NodeMetadata.merge/2`.
+
+  The work runs in two steps: `batch/1` collapses tags within the changeset
+  without storage, and `resolve/3` rewrites the remaining tags to their
+  stored owners. `deduplicate/2` runs both against a backend.
 
   A stored tag also matches through its `aliases`, the labels of tags
   that `Mnemosyne.Pipeline.TagConsolidator` merged into it. Tags stored
@@ -16,93 +21,198 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   alias Mnemosyne.Graph.Changeset
   alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.NodeMetadata
+  alias Mnemosyne.Pipeline.TagKeys
 
   @doc "Deduplicates Tag nodes in the changeset against both the batch and the existing graph."
   @spec deduplicate(Changeset.t(), keyword()) :: {:ok, Changeset.t()} | {:error, term()}
   def deduplicate(%Changeset{} = changeset, opts) do
-    {tags, other_nodes} = Enum.split_with(changeset.additions, &match?(%Tag{}, &1))
-    tags = Enum.map(tags, &%{&1 | label: normalize_label(&1.label)})
+    tag_count = count_tags(changeset)
 
-    if tags == [] do
+    if tag_count == 0 do
       {:ok, changeset}
     else
-      repo_id = Keyword.get(opts, :repo_id)
-
       Mnemosyne.Telemetry.span(
         [:tag_deduplicator, :deduplicate],
-        %{repo_id: repo_id, tag_count: length(tags)},
+        %{repo_id: Keyword.get(opts, :repo_id), tag_count: tag_count},
         fn ->
-          {result, deduped_count} = do_deduplicate(tags, other_nodes, changeset, opts)
-          {result, %{deduped: deduped_count}}
+          result = do_deduplicate(changeset, opts)
+          {result, %{deduped: deduped_count(result, tag_count)}}
         end
       )
     end
   end
 
-  defp do_deduplicate(tags, other_nodes, %Changeset{} = changeset, opts) do
-    {kept_tags, rewrites} = deduplicate_batch(tags)
+  defp count_tags(changeset), do: Enum.count(changeset.additions, &match?(%Tag{}, &1))
 
-    with {:ok, rewrites} <- maybe_deduplicate_against_graph(kept_tags, rewrites, opts),
-         rewrites =
-           Map.new(rewrites, fn {source_id, target_id} ->
-             {source_id, Map.get(rewrites, target_id, target_id)}
-           end),
-         {:ok, cleaned_metadata} <- clean_metadata(changeset.metadata, rewrites, opts) do
-      {surviving_tags, rewrites} = remove_replaced_tags(kept_tags, rewrites)
-      rewritten_links = rewrite_links(changeset.links, rewrites)
-      deduped_links = Enum.uniq(rewritten_links)
+  defp deduped_count({:ok, changeset}, tag_count), do: tag_count - count_tags(changeset)
+  defp deduped_count({:error, _reason}, _tag_count), do: 0
 
-      result =
-        {:ok,
-         %Changeset{
-           changeset
-           | additions: other_nodes ++ surviving_tags,
-             links: deduped_links,
-             metadata: cleaned_metadata
-         }}
+  defp do_deduplicate(changeset, opts) do
+    changeset = batch(changeset)
+    labels = for %Tag{label: label} <- changeset.additions, do: label
 
-      {result, map_size(rewrites)}
-    else
-      {:error, _reason} = error -> {error, 0}
+    with {:ok, graph_tags} <- fetch_graph_tags(labels, opts),
+         owners = build_graph_lookup(graph_tags),
+         owner_ids = owner_ids(labels, owners, changeset.metadata),
+         {:ok, current_metadata} <- fetch_metadata(owner_ids, opts) do
+      {:ok, resolve(changeset, owners, current_metadata)}
     end
   end
 
-  defp maybe_deduplicate_against_graph(kept_tags, rewrites, opts) do
-    labels = Enum.map(kept_tags, & &1.label)
+  @doc "Returns the stored form of a tag label. See `Mnemosyne.Pipeline.TagKeys.normalize/1`."
+  @spec normalize_label(String.t()) :: String.t()
+  defdelegate normalize_label(label), to: TagKeys, as: :normalize
 
-    with {:ok, graph_tags} <- fetch_graph_tags(labels, opts) do
-      graph_lookup = build_graph_lookup(graph_tags)
-      {:ok, deduplicate_against_graph(kept_tags, graph_lookup, rewrites)}
-    end
+  @doc """
+  Normalizes tag labels and collapses tags with equal labels and audiences
+  within the changeset, without reading storage.
+
+  A tag's audience comes from its changeset metadata; a missing entry or a
+  `nil` audience counts as `:repo`. The first tag with a label and audience
+  survives. Later ones are removed as described in `resolve/3`.
+  """
+  @spec batch(Changeset.t()) :: Changeset.t()
+  def batch(%Changeset{} = changeset) do
+    additions =
+      Enum.map(changeset.additions, fn
+        %Tag{} = tag -> %{tag | label: TagKeys.normalize(tag.label)}
+        node -> node
+      end)
+
+    {rewrites, _first_ids} =
+      Enum.reduce(additions, {%{}, %{}}, fn
+        %Tag{id: id, label: label}, {rewrites, first_ids} ->
+          key = {audience(changeset.metadata, id), label}
+
+          case Map.fetch(first_ids, key) do
+            {:ok, first_id} -> {Map.put(rewrites, id, first_id), first_ids}
+            :error -> {rewrites, Map.put(first_ids, key, id)}
+          end
+
+        _node, acc ->
+          acc
+      end)
+
+    rewrite(%{changeset | additions: additions}, rewrites, %{})
   end
 
   @doc """
-  Returns the stored form of a tag label.
+  Rewrites tags in the changeset to the tags that own their labels.
 
-  Lowercases the label and treats whitespace, hyphens and underscores as one
-  separator.
+  `owners` maps a normalized label to the ID of the tag owning it.
+  `current_metadata` holds the stored metadata of those owners by ID. A tag
+  is only rewritten to an owner of the same audience, read from the
+  changeset's metadata and then `current_metadata`, so calling this once per
+  audience with that audience's owners keeps audiences apart. Rewrites follow
+  chains, so a tag owned by another replaced tag moves to the final owner.
+
+  A replaced tag is removed. Changeset links and the links carried on the
+  remaining additions move to the owner without creating self links. Links
+  carried only on the removed tag are kept as changeset links from the owner.
+  Its metadata is merged into the owner's, starting from the changeset's
+  entry for the owner, then `current_metadata`, then fresh metadata.
   """
-  @spec normalize_label(String.t()) :: String.t()
-  def normalize_label(label) do
-    label
-    |> String.downcase()
-    |> String.split(~r/[\s_-]+/u, trim: true)
-    |> Enum.join(" ")
+  @spec resolve(Changeset.t(), %{String.t() => String.t()}, %{
+          String.t() => NodeMetadata.t()
+        }) :: Changeset.t()
+  def resolve(%Changeset{} = changeset, owners, current_metadata) do
+    owner_metadata = Map.merge(current_metadata, changeset.metadata)
+
+    rewrites =
+      for %Tag{id: id, label: label} <- changeset.additions,
+          owner_id = Map.get(owners, TagKeys.normalize(label)),
+          owner_id != nil,
+          audience(changeset.metadata, id) == audience(owner_metadata, owner_id),
+          into: %{},
+          do: {id, owner_id}
+
+    rewrite(changeset, rewrites, current_metadata)
   end
 
-  defp deduplicate_batch(tags) do
-    {kept, rewrites, _seen} =
-      Enum.reduce(tags, {[], %{}, %{}}, fn tag, {acc, rw, seen} ->
-        case Map.get(seen, tag.label) do
-          nil ->
-            {[tag | acc], rw, Map.put(seen, tag.label, tag.id)}
+  defp audience(metadata, id), do: metadata |> Map.get(id, %{}) |> Map.get(:audience) || :repo
 
-          existing_id ->
-            {acc, Map.put(rw, tag.id, existing_id), seen}
-        end
-      end)
+  defp rewrite(%Changeset{} = changeset, rewrites, current_metadata) do
+    rewrites = follow_chains(rewrites)
 
-    {Enum.reverse(kept), rewrites}
+    {removed, kept} =
+      Enum.split_with(
+        changeset.additions,
+        &(match?(%Tag{}, &1) and Map.has_key?(rewrites, &1.id))
+      )
+
+    carried =
+      for %Tag{id: id, links: links} <- removed,
+          {type, linked_ids} <- links,
+          linked_id <- linked_ids,
+          do: {id, linked_id, type}
+
+    %Changeset{
+      changeset
+      | additions: Enum.map(kept, &rewrite_node_links(&1, rewrites)),
+        links: rewrite_links(changeset.links ++ carried, rewrites),
+        metadata:
+          Enum.reduce(rewrites, changeset.metadata, &transfer_metadata(&2, &1, current_metadata))
+    }
+  end
+
+  # A tag owned by itself stays, and so does one whose chain loops back.
+  defp follow_chains(rewrites) do
+    rewrites = Map.reject(rewrites, fn {id, target_id} -> id == target_id end)
+
+    for {id, _target_id} <- rewrites,
+        target_id = final_target(rewrites, id, [id]),
+        target_id != nil,
+        into: %{},
+        do: {id, target_id}
+  end
+
+  defp final_target(rewrites, id, seen) do
+    case Map.fetch(rewrites, id) do
+      :error ->
+        id
+
+      {:ok, next_id} ->
+        if next_id in seen, do: nil, else: final_target(rewrites, next_id, [next_id | seen])
+    end
+  end
+
+  # Self links given by the caller are kept; only rewritten ones are dropped.
+  defp rewrite_links(links, rewrites) do
+    for {from, to, type} <- links,
+        new_from = Map.get(rewrites, from, from),
+        new_to = Map.get(rewrites, to, to),
+        new_from != new_to or from == to,
+        uniq: true,
+        do: {new_from, new_to, type}
+  end
+
+  defp rewrite_node_links(%{id: id, links: links} = node, rewrites) do
+    links =
+      Map.new(links, fn {type, linked_ids} -> {type, rewrite_ids(linked_ids, id, rewrites)} end)
+
+    %{node | links: links}
+  end
+
+  defp rewrite_ids(linked_ids, node_id, rewrites) do
+    for linked_id <- linked_ids,
+        target_id = Map.get(rewrites, linked_id, linked_id),
+        target_id != node_id or linked_id == node_id,
+        into: MapSet.new(),
+        do: target_id
+  end
+
+  defp transfer_metadata(metadata, {source_id, target_id}, current_metadata) do
+    case Map.pop(metadata, source_id) do
+      {nil, metadata} ->
+        metadata
+
+      {source, metadata} ->
+        target =
+          Map.get(metadata, target_id) || Map.get(current_metadata, target_id) ||
+            NodeMetadata.new()
+
+        Map.put(metadata, target_id, NodeMetadata.merge(target, source))
+    end
   end
 
   # Backends without `get_tags_by_labels/2` return every stored tag;
@@ -133,61 +243,21 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     Map.new(aliases ++ labels)
   end
 
-  defp deduplicate_against_graph(kept_tags, graph_lookup, rewrites) do
-    Enum.reduce(kept_tags, rewrites, fn tag, acc ->
-      case Map.get(graph_lookup, tag.label) do
-        nil -> acc
-        existing_id -> Map.put(acc, tag.id, existing_id)
-      end
-    end)
+  defp owner_ids(labels, owners, metadata) do
+    labels
+    |> Enum.flat_map(&List.wrap(Map.get(owners, &1)))
+    |> Enum.uniq()
+    |> Enum.reject(&Map.has_key?(metadata, &1))
   end
 
-  defp remove_replaced_tags(tags, rewrites) do
-    surviving = Enum.reject(tags, &Map.has_key?(rewrites, &1.id))
-    {surviving, rewrites}
-  end
+  defp fetch_metadata([], _opts), do: {:ok, %{}}
 
-  defp rewrite_links(links, rewrites) do
-    Enum.map(links, fn {from, to, type} ->
-      {Map.get(rewrites, from, from), Map.get(rewrites, to, to), type}
-    end)
-  end
-
-  defp clean_metadata(metadata, rewrites, _opts) when map_size(rewrites) == 0,
-    do: {:ok, metadata}
-
-  defp clean_metadata(metadata, rewrites, opts) do
+  defp fetch_metadata(ids, opts) do
     {backend_mod, backend_state} = Keyword.fetch!(opts, :backend)
 
-    target_ids =
-      rewrites |> Map.values() |> Enum.uniq() |> Enum.reject(&Map.has_key?(metadata, &1))
-
-    with {:ok, stored_metadata, _state} <- backend_mod.get_metadata(target_ids, backend_state) do
-      metadata = Map.merge(stored_metadata, metadata)
-
-      {:ok,
-       Enum.reduce(rewrites, metadata, fn {source_id, target_id}, acc ->
-         propagate_reward(acc, source_id, target_id)
-       end)}
-    end
-  end
-
-  defp propagate_reward(metadata, source_id, target_id) do
-    case Map.get(metadata, source_id) do
-      %NodeMetadata{cumulative_reward: reward} = source_meta ->
-        target_meta = Map.get(metadata, target_id, NodeMetadata.new())
-
-        updated_target =
-          target_meta
-          |> NodeMetadata.update_reward(reward)
-          |> NodeMetadata.merge_custom(source_meta)
-
-        metadata
-        |> Map.delete(source_id)
-        |> Map.put(target_id, updated_target)
-
-      nil ->
-        Map.delete(metadata, source_id)
+    case backend_mod.get_metadata(ids, backend_state) do
+      {:ok, metadata, _state} -> {:ok, metadata}
+      {:error, _reason} = error -> error
     end
   end
 end
