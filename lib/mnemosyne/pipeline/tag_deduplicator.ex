@@ -131,7 +131,10 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
 
   defp audience(metadata, id), do: metadata |> Map.get(id, %{}) |> Map.get(:audience) || :repo
 
-  defp rewrite(%Changeset{} = changeset, rewrites, current_metadata) do
+  @doc false
+  @spec rewrite(Changeset.t(), %{String.t() => String.t()}, %{String.t() => NodeMetadata.t()}) ::
+          Changeset.t()
+  def rewrite(%Changeset{} = changeset, rewrites, current_metadata) do
     rewrites = follow_chains(rewrites)
 
     {removed, kept} =

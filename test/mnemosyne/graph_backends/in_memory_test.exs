@@ -338,9 +338,7 @@ defmodule Mnemosyne.GraphBackends.InMemoryTest do
       assert candidates == []
     end
 
-    test "built-in thresholds admit matching fresh nodes" do
-      {:ok, state} = InMemory.init([])
-
+    defp fresh_candidates do
       {:ok, config} =
         Zoi.parse(Mnemosyne.Config.t(), %{
           llm: %{model: "test"},
@@ -371,7 +369,13 @@ defmodule Mnemosyne.GraphBackends.InMemoryTest do
           |> Changeset.put_metadata(node.id, metadata)
         end)
 
-      {:ok, state} = InMemory.apply_changeset(changeset, state)
+      {changeset, config.value_function}
+    end
+
+    test "built-in thresholds admit matching fresh nodes without metadata" do
+      {changeset, vf} = fresh_candidates()
+      {:ok, state} = InMemory.init([])
+      {:ok, state} = InMemory.apply_changeset(%{changeset | metadata: %{}}, state)
 
       for {type, expected_id} <-
             [procedural: "proc-1", subgoal: "subgoal-1", tag: "tag-1", intent: "intent-1"] do
@@ -380,13 +384,35 @@ defmodule Mnemosyne.GraphBackends.InMemoryTest do
                    [type],
                    @test_vector,
                    [],
-                   config.value_function,
+                   vf,
                    [],
                    state
                  )
 
         assert node.id == expected_id
-        assert score >= config.value_function.params[type].threshold
+        assert score >= vf.params[type].threshold
+      end
+    end
+
+    test "persisted metadata weights fresh candidates before threshold filtering" do
+      {changeset, vf} = fresh_candidates()
+      {:ok, state} = InMemory.init([])
+      {:ok, state} = InMemory.apply_changeset(changeset, state)
+
+      for {type, expected} <- [procedural: 0.15, subgoal: 0.3, tag: 0.15, intent: 0.15] do
+        vf = put_in(vf, [:params, type, :lambda], 0.0)
+        unfiltered = put_in(vf, [:params, type, :threshold], 0.0)
+
+        assert {:ok, [{node, score}], _} =
+                 InMemory.find_candidates([type], @test_vector, [], unfiltered, [], state)
+
+        assert_in_delta score, expected, 0.0001
+
+        assert {:ok, filtered, _} =
+                 InMemory.find_candidates([type], @test_vector, [], vf, [], state)
+
+        assert Enum.map(filtered, fn {n, _} -> n.id end) ==
+                 if(score >= vf.params[type].threshold, do: [node.id], else: [])
       end
     end
 

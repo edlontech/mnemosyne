@@ -1,0 +1,347 @@
+defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
+  @moduledoc false
+
+  alias Mnemosyne.Graph
+  alias Mnemosyne.Graph.Changeset
+  alias Mnemosyne.Graph.Node, as: NodeProtocol
+  alias Mnemosyne.Graph.Node.Intent
+  alias Mnemosyne.Graph.Node.Semantic
+  alias Mnemosyne.Graph.Node.Tag
+  alias Mnemosyne.Graph.Similarity
+  alias Mnemosyne.GraphBackends.InMemory.Work
+  alias Mnemosyne.NodeMetadata
+  alias Mnemosyne.Pipeline.SemanticConsolidator
+  alias Mnemosyne.Pipeline.TagConsolidator
+  alias Mnemosyne.Pipeline.TagDeduplicator
+  alias Mnemosyne.Pipeline.TagKeys
+
+  @lease_ms :timer.minutes(5)
+  @retry_ms :timer.seconds(1)
+
+  # Exact reuse applies to new IDs. In-place tag updates (repair/consolidation)
+  # retain their identity, even in a legacy graph with duplicate owners.
+  def resolve(cs, state) do
+    incoming =
+      for %Tag{} = tag <- cs.additions, not Map.has_key?(state.graph.nodes, tag.id), do: tag
+
+    if incoming == [] do
+      cs
+    else
+      scoped_key = fn tag -> {audience(cs, tag.id), TagKeys.normalize(tag.label)} end
+      keys = MapSet.new(incoming, scoped_key)
+
+      owners =
+        for tag <- Graph.nodes_by_type(state.graph, :tag),
+            {kind, key} <- TagKeys.entries(tag.label, Map.get(tag, :aliases)),
+            kind in [:label, :alias],
+            key = {audience(state, tag.id), key},
+            key in keys,
+            do: {key, {kind != :label, tag_rank(state, tag)}, tag.id}
+
+      lookup = owners |> Enum.sort(:desc) |> Map.new(fn {key, _rank, id} -> {key, id} end)
+
+      rewrites =
+        for tag <- incoming, owner = lookup[scoped_key.(tag)], into: %{}, do: {tag.id, owner}
+
+      TagDeduplicator.rewrite(cs, rewrites, state.metadata)
+    end
+  end
+
+  defp tag_rank(state, tag),
+    do: TagConsolidator.survivor_rank(length(members(state, tag)), tag.created_at, tag.id)
+
+  def candidates(item, opts, state) do
+    with :ok <- validate(item, state) do
+      subject = Map.fetch!(state.graph.nodes, item.id)
+      ranked = ranked(subject, opts, state)
+
+      {projections, revisions} =
+        Enum.map_reduce([{subject, nil} | ranked], %{}, &project(&1, &2, state))
+
+      [subject | candidates] = projections
+
+      {:ok, %{item: %{item | dependencies: revisions}, subject: subject, candidates: candidates},
+       state}
+    end
+  end
+
+  defp project({node, score}, revisions, state) do
+    {fields, facts} = fields(node, state)
+    dependencies = Map.take(state.work.revisions, [node.id | Enum.map(facts, & &1.id)])
+
+    projection =
+      Map.merge(fields, %{
+        id: node.id,
+        revision: Map.fetch!(dependencies, node.id),
+        created_at: node.created_at,
+        audience: audience(state, node.id),
+        negative_digest: state.work.negatives[node.id]
+      })
+
+    projection = if is_nil(score), do: projection, else: Map.put(projection, :score, score)
+    {projection, Map.merge(revisions, dependencies)}
+  end
+
+  defp ranked(%Tag{} = tag, _opts, state) do
+    key = TagKeys.singular(tag.label)
+
+    lexical_neighbors(state, tag)
+    |> Enum.sort_by(fn other ->
+      if TagKeys.singular(other.label) == key,
+        do: {0, tag_rank(state, other)},
+        else: {1, {-length(members(state, other)), other.id}}
+    end)
+    |> Enum.take(5)
+    |> Enum.map(&{&1, nil})
+  end
+
+  defp ranked(%{embedding: nil}, _opts, _state), do: []
+
+  defp ranked(%Intent{} = intent, _opts, state),
+    do: nearest(intent, scoped(state, :intent, intent))
+
+  defp ranked(%Semantic{} = fact, opts, state) do
+    peers =
+      for %Tag{} = tag <- members(state, fact),
+          %Semantic{} = peer <- members(state, tag),
+          peer.id != fact.id,
+          uniq: true,
+          do: peer
+
+    threshold = Keyword.get(opts, :threshold, SemanticConsolidator.default_threshold())
+    Enum.filter(nearest(fact, peers), fn {_node, score} -> score > threshold end)
+  end
+
+  defp nearest(subject, peers) do
+    for(
+      node <- peers,
+      not is_nil(node.embedding),
+      do: {node, Similarity.cosine_similarity(subject.embedding, node.embedding)}
+    )
+    |> Enum.min_by(fn {node, score} -> {-score, node.id} end, fn -> nil end)
+    |> List.wrap()
+  end
+
+  defp fields(%Tag{} = tag, state) do
+    members = members(state, tag)
+
+    facts =
+      members |> Enum.filter(&is_struct(&1, Semantic)) |> Enum.sort_by(& &1.id) |> Enum.take(3)
+
+    {%{
+       label: tag.label,
+       aliases: Map.get(tag, :aliases, []),
+       membership_count: length(members),
+       facts: Enum.map(facts, & &1.proposition)
+     }, facts}
+  end
+
+  defp fields(%Intent{} = intent, _state), do: {%{description: intent.description}, []}
+
+  defp fields(%Semantic{} = fact, state) do
+    meta = state.metadata[fact.id]
+    {%{proposition: fact.proposition, metadata: if(meta, do: %{meta | custom: %{}})}, []}
+  end
+
+  # Only policy-approved fields are patches. Edges and metadata come from the live graph.
+  def merge_changeset(item, %{survivor: keep, loser: drop} = decision, state) do
+    with true <-
+           keep != drop and Map.has_key?(item.dependencies, keep) and
+             Map.has_key?(item.dependencies, drop),
+         %{__struct__: type} = survivor <- state.graph.nodes[keep],
+         %{__struct__: ^type} = loser <- state.graph.nodes[drop],
+         true <- type == %{tags: Tag, semantics: Semantic, intents: Intent}[item.operation],
+         true <-
+           audience(state, keep) == audience(state, drop) and
+             audience(state, keep) == audience(state, item.id) do
+      survivor = Map.merge(survivor, Map.take(decision, patch_fields(survivor)))
+      links = transfer_links(state, keep, loser)
+
+      meta =
+        case {state.metadata[keep], state.metadata[drop]} do
+          {nil, nil} -> %{}
+          {nil, removed} -> %{keep => removed}
+          {current, removed} -> %{keep => NodeMetadata.merge(current, removed)}
+        end
+
+      {:ok, %Changeset{additions: [survivor], links: links, metadata: meta}}
+    else
+      _ -> {:error, :stale}
+    end
+  end
+
+  # Raw node replacements can carry a link on just one endpoint.
+  defp transfer_links(state, keep, loser) do
+    incoming =
+      for {id, node} <- state.graph.nodes,
+          {type, ids} <- node.links,
+          loser.id in ids,
+          do: {type, id}
+
+    outgoing = for {type, ids} <- loser.links, id <- ids, do: {type, id}
+
+    for {type, id} <- incoming ++ outgoing,
+        id not in [keep, loser.id],
+        Map.has_key?(state.graph.nodes, id),
+        audience(state, id) == audience(state, keep),
+        uniq: true,
+        do: {keep, id, type}
+  end
+
+  defp patch_fields(%Tag{}), do: [:label, :aliases, :embedding]
+  defp patch_fields(%Intent{}), do: [:description, :embedding]
+  defp patch_fields(%Semantic{}), do: [:proposition, :embedding]
+
+  def claim_work(op, limit, state) when is_integer(limit) and limit > 0 do
+    now = now()
+
+    items =
+      state.work.pending[op]
+      |> Enum.filter(fn {id, _rev} -> ready?(state, id, now) end)
+      |> Enum.sort()
+      |> Enum.take(limit)
+      |> Enum.map(fn {id, revision} ->
+        %{
+          id: id,
+          operation: op,
+          revision: revision,
+          lease_token: :crypto.strong_rand_bytes(16),
+          leased_until: now + @lease_ms,
+          dependencies: %{},
+          negative_digest: nil
+        }
+      end)
+
+    leases =
+      Enum.reduce(items, state.leases, &Map.put(&2, &1.id, {&1.lease_token, &1.leased_until}))
+
+    {:ok, items, %{state | leases: leases}}
+  end
+
+  def work_available?(op, state) do
+    now = now()
+    {:ok, Enum.any?(state.work.pending[op], fn {id, _rev} -> ready?(state, id, now) end), state}
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp ready?(state, id, now) do
+    case state.leases[id] do
+      nil -> true
+      {_token, until} -> until <= now
+    end
+  end
+
+  defp validate(item, state) do
+    with {token, until} when is_binary(token) and token == item.lease_token <-
+           state.leases[item.id],
+         true <- until > now() and state.work.pending[item.operation][item.id] == item.revision do
+      :ok
+    else
+      _ -> {:error, :stale}
+    end
+  end
+
+  def release_work(item, state) do
+    with :ok <- validate(item, state) do
+      {:ok, %{state | leases: Map.put(state.leases, item.id, {nil, now() + @retry_ms})}}
+    end
+  end
+
+  def ack(item, state) do
+    with :ok <- validate(item, state), {:ok, work} <- Work.complete(state.work, item) do
+      {:ok, %{state | leases: Map.delete(state.leases, item.id), work: work}}
+    end
+  end
+
+  # Expand both neighborhoods: removing evidence changes a decision just as adding it does.
+  def invalidate(after_state, before, ids) do
+    affected =
+      for id <- Enum.uniq(ids),
+          material(before, id) != material(after_state, id),
+          state <- [before, after_state],
+          affected <- affected(state, state.graph.nodes[id]),
+          into: MapSet.new(),
+          do: affected
+
+    work =
+      Enum.reduce(affected, after_state.work, fn id, work ->
+        case after_state.graph.nodes[id] do
+          %Tag{} -> Work.touch(work, :tags, id)
+          %Intent{} -> Work.touch(work, :intents, id)
+          %Semantic{} -> Work.touch(work, :semantics, id)
+          _ -> Work.remove(work, id)
+        end
+      end)
+
+    %{after_state | work: work, leases: Map.drop(after_state.leases, MapSet.to_list(affected))}
+  end
+
+  defp material(state, id) do
+    case state.graph.nodes[id] do
+      nil ->
+        nil
+
+      node ->
+        {Map.take(node, [
+           :__struct__,
+           :created_at,
+           :description,
+           :proposition,
+           :embedding,
+           :label,
+           :aliases
+         ]), NodeProtocol.links(node, :membership), audience(state, id),
+         scoring_metadata(node, state.metadata[id])}
+    end
+  end
+
+  defp scoring_metadata(%Semantic{}, %{} = meta),
+    do: Map.take(meta, [:created_at, :cumulative_reward, :reward_count])
+
+  defp scoring_metadata(_node, _meta), do: nil
+
+  defp affected(_state, nil), do: []
+
+  defp affected(state, %Tag{} = tag),
+    do: [tag.id | Enum.map(lexical_neighbors(state, tag) ++ members(state, tag), & &1.id)]
+
+  defp affected(state, %Intent{} = intent),
+    do: [intent.id | Enum.map(scoped(state, :intent, intent), & &1.id)]
+
+  defp affected(state, %Semantic{} = fact) do
+    tags = Enum.filter(members(state, fact), &is_struct(&1, Tag))
+    [fact.id | Enum.flat_map(tags, &affected(state, &1))]
+  end
+
+  defp affected(state, node),
+    do:
+      Enum.flat_map(Enum.filter(members(state, node), &is_struct(&1, Tag)), &affected(state, &1))
+
+  defp members(state, node) do
+    for id <- NodeProtocol.links(node, :membership),
+        member = state.graph.nodes[id],
+        audience(state, id) == audience(state, node.id),
+        do: member
+  end
+
+  defp scoped(state, type, subject) do
+    Enum.filter(
+      Graph.nodes_by_type(state.graph, type),
+      &(&1.id != subject.id and audience(state, &1.id) == audience(state, subject.id))
+    )
+  end
+
+  defp lexical_neighbors(state, tag) do
+    tokens = tag.label |> TagKeys.singular() |> String.split()
+
+    Enum.filter(scoped(state, :tag, tag), fn other ->
+      other = other.label |> TagKeys.singular() |> String.split()
+
+      tokens != [] and
+        (tokens == other or TagKeys.candidate?(tokens, other) or TagKeys.candidate?(other, tokens))
+    end)
+  end
+
+  defp audience(state, id), do: Map.get(Map.get(state.metadata, id, %{}), :audience) || :repo
+end
