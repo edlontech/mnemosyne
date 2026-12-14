@@ -105,7 +105,7 @@ Mnemosyne.ingest("support", trajectory,
 )
 ```
 
-The replacement config controls ordinary trajectory embedding calls, and `llm_opts` flows through ingestion LLM stages where used. Per-call `embedding_opts` currently reaches only write-time intent merging. Execution options do not enter payload identity. The first admitted call owns execution for coalesced work; later equal callers' overrides are ignored, and an equal stored retry returns the original receipt without rerunning adapters.
+The replacement config controls ordinary trajectory embedding calls, and `llm_opts` flows through ingestion LLM stages where used. Ingestion no longer uses `embedding_opts` for merging. Similarity checks, model synthesis and re-embedding of intents run later with the repository's [maintenance configuration](graph-maintenance.md#intent-consolidation). Exact tag and alias reuse still happens before commit. Similar intents remain visible separately unless the application runs maintenance. Execution options do not enter payload identity. The first admitted call owns execution for coalesced work; later equal callers' overrides are ignored, and an equal stored retry returns the original receipt without rerunning adapters.
 
 ## Recall During Active Work
 

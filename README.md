@@ -117,7 +117,7 @@ See [Access Control](guides/access-control.md) for setup, protected API boundari
 
 Source IDs are stable and repo-scoped: the same string can identify independent payloads in different repositories. Equal concurrent calls for a pending source coalesce into one extraction and receive the same receipt. The first admitted call supplies the execution configuration for that shared work.
 
-Per-call `config`, `llm`, `embedding`, and `llm_opts` change ingestion execution only. The config supplies options for ordinary trajectory embedding calls; `embedding_opts` currently applies only to write-time intent merging. None of these options enter payload identity or rebuild an already stored source. Applications own unfinished steps, recovery after an error, and concurrency policy before submitting complete trajectories.
+Per-call `config`, `llm`, `embedding`, and `llm_opts` change ingestion execution only. The config supplies options for ordinary trajectory embedding calls. Intent merging runs separately using the repository configuration, not per-call `embedding_opts`. None of these options enter payload identity or rebuild an already stored source. Applications own unfinished steps, recovery after an error, and concurrency policy before submitting complete trajectories.
 
 ## Architecture
 
@@ -142,7 +142,9 @@ Each repository has its own `MemoryStore` and backend. The built-in `InMemory` b
 
 ## Maintenance and Events
 
-`Mnemosyne.consolidate_tags/2` merges tags that name the same entity, `Mnemosyne.consolidate_semantics/2` merges near-duplicate semantic knowledge, and `Mnemosyne.decay_nodes/2` removes low-utility graph nodes. Ingestion identity records remain after graph deletion or decay, so retrying a deleted source returns its original receipt rather than recreating memory. `Mnemosyne.forget/3` is the explicit undo: it deletes the nodes an ingestion produced, prunes orphaned tags and intents, and removes the identity record so the source ID can be ingested again.
+Schedule `Mnemosyne.Maintenance.consolidate_tags/2`, `consolidate_intents/2` and `consolidate_semantics/2` in your application. Each waits for one [bounded batch](guides/graph-maintenance.md#run-one-batch). Ingestion still resolves exact tags but no longer merges similar intents. Without maintenance they remain separate. The top-level tag and semantic triggers acknowledge admission only and return an error when busy.
+
+`Mnemosyne.decay_nodes/2` removes low-utility graph nodes. Ingestion identity records remain after graph deletion or decay, so retrying a deleted source returns its original receipt rather than recreating memory. `Mnemosyne.forget/3` is the explicit undo: it deletes the nodes an ingestion produced, prunes orphaned tags and intents, and removes the identity record so the source ID can be ingested again.
 
 `Mnemosyne.Notifier` emits authoritative ingestion, recall, graph-write, and maintenance outcomes. Notifier failures are isolated from memory operations.
 

@@ -1150,7 +1150,12 @@ defmodule Mnemosyne.MemoryStoreTest do
         {:ok, result, Keyword.fetch!(opts, :backend)}
       end)
 
-      pid = start_store(tmp_dir, repo_id: "maintenance-repo", telemetry_labels: labels)
+      pid =
+        start_store(tmp_dir,
+          backend: {TestLegacyBackend, []},
+          repo_id: "maintenance-repo",
+          telemetry_labels: labels
+        )
 
       :ok =
         MemoryStore.consolidate_semantics(pid,
@@ -1229,11 +1234,20 @@ defmodule Mnemosyne.MemoryStoreTest do
       assert %Graph{} = MemoryStore.get_graph(pid)
     end
 
-    test "accepts concurrent requests without crashing", %{tmp_dir: tmp_dir} do
+    test "reports a concurrent request as busy without crashing", %{tmp_dir: tmp_dir} do
       pid = start_store(tmp_dir)
+      request = {:maintenance, :consolidate_semantics, []}
 
-      :ok = MemoryStore.consolidate_semantics(pid)
-      :ok = MemoryStore.consolidate_semantics(pid)
+      :sys.suspend(pid)
+      first = :gen_server.send_request(pid, request)
+      second = :gen_server.send_request(pid, request)
+      :sys.resume(pid)
+
+      assert {:reply, :ok} = :gen_server.receive_response(first, 1_000)
+
+      assert {:reply, {:error, %Mnemosyne.Errors.Invalid.AccessError{reason: :maintenance_busy}}} =
+               :gen_server.receive_response(second, 1_000)
+
       assert %Graph{} = MemoryStore.get_graph(pid)
     end
   end
@@ -1250,12 +1264,17 @@ defmodule Mnemosyne.MemoryStoreTest do
         {:ok, result, Keyword.fetch!(opts, :backend)}
       end)
 
-      pid = start_store(tmp_dir, repo_id: "maintenance-repo", telemetry_labels: labels)
+      pid =
+        start_store(tmp_dir,
+          backend: {TestLegacyBackend, []},
+          repo_id: "maintenance-repo",
+          telemetry_labels: labels
+        )
 
       :ok = MemoryStore.consolidate_tags(pid, model_context: :caller_supplied)
 
       assert_receive {:consolidation_opts, opts}
-      assert {InMemory, _} = opts[:backend]
+      assert {TestLegacyBackend, _} = opts[:backend]
       assert %Config{} = opts[:config]
       assert opts[:llm] == Mnemosyne.MockLLM
       assert opts[:embedding] == Mnemosyne.MockEmbedding

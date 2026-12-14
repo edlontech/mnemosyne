@@ -129,6 +129,11 @@ defmodule Mnemosyne.MaintenanceTelemetryTest do
       attach_telemetry([:mnemosyne, :consolidator, :consolidate, :start])
       attach_telemetry([:mnemosyne, :consolidator, :consolidate, :stop])
 
+      stub(Mnemosyne.MockLLM, :chat_structured, fn _messages, _schema, _opts ->
+        content = %{merged_statement: "", relationship: "WEAK_RELATED_STITCH_RISK"}
+        {:ok, %Mnemosyne.LLM.Response{content: content, model: "mock:test", usage: %{}}}
+      end)
+
       store = start_store(tmp_dir)
       seed_semantic_nodes(store, 3)
 

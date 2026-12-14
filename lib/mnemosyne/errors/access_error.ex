@@ -38,6 +38,9 @@ defmodule Mnemosyne.Errors.Invalid.AccessError do
     do: "raw changesets are disabled for protected repos"
 
   defp format_reason(:raw_deletion_disabled), do: "raw deletion is disabled for protected repos"
-  defp format_reason(:maintenance_busy), do: "maintenance requires an idle write lane"
+
+  defp format_reason(:maintenance_busy),
+    do: "another maintenance task, or a write on a protected repo, is active"
+
   defp format_reason(reason), do: inspect(reason)
 end

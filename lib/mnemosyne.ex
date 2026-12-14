@@ -481,12 +481,23 @@ defmodule Mnemosyne do
   (`:consolidation_completed`) to observe results. Protected repos require
   trusted repo membership via `:authorization` and an idle write lane.
 
+  On backends implementing `Mnemosyne.MaintenanceBackend` this trigger runs one
+  bounded batch of `Mnemosyne.Maintenance.consolidate_semantics/2` (default 25
+  items) instead of a full pass. It is not a full re-evaluation, a drain or an
+  awaitable job: its event reports that batch, with `remaining?` in the event
+  metadata, and a failed batch emits no event. Schedule drains with
+  `Mnemosyne.Maintenance`. Other backends keep the full legacy pass.
+
+  Returns `{:error, %AccessError{reason: :maintenance_busy}}` instead of
+  accepting the request while another maintenance task runs.
+
   ## Options
 
     * `:supervisor` - Name of the Mnemosyne supervisor. Defaults to `Mnemosyne.Supervisor`.
+    * `:threshold` - similarity a pair must exceed, from 0 to 1 (default `0.7`).
+      Capable backends reject other values with `{:error, :invalid_options}`.
   """
-  @spec consolidate_semantics(String.t(), keyword()) ::
-          :ok | {:error, Mnemosyne.Errors.error()}
+  @spec consolidate_semantics(String.t(), keyword()) :: :ok | {:error, term()}
   def consolidate_semantics(repo_id, opts \\ []) do
     with {:ok, pid} <- lookup_repo(repo_id, opts) do
       MemoryStore.consolidate_semantics(pid, opts)
@@ -507,11 +518,18 @@ defmodule Mnemosyne do
   (`:tag_consolidation_completed`) to observe results. Protected repos require
   trusted repo membership via `:authorization` and an idle write lane.
 
+  On backends implementing `Mnemosyne.MaintenanceBackend` this trigger runs one
+  bounded batch of `Mnemosyne.Maintenance.consolidate_tags/2` (default 50
+  items), with the same limits and event metadata as
+  `consolidate_semantics/2`. Other backends keep the full legacy pass. Returns
+  `{:error, %AccessError{reason: :maintenance_busy}}` while another
+  maintenance task runs.
+
   ## Options
 
     * `:supervisor` - Name of the Mnemosyne supervisor. Defaults to `Mnemosyne.Supervisor`.
   """
-  @spec consolidate_tags(String.t(), keyword()) :: :ok | {:error, Mnemosyne.Errors.error()}
+  @spec consolidate_tags(String.t(), keyword()) :: :ok | {:error, term()}
   def consolidate_tags(repo_id, opts \\ []) do
     with {:ok, pid} <- lookup_repo(repo_id, opts) do
       MemoryStore.consolidate_tags(pid, opts)
@@ -525,7 +543,9 @@ defmodule Mnemosyne do
   below the threshold. Cleans up orphaned Tags/Intents after deletion. Returns
   immediately; pruning runs in the background. Subscribe to Notifier events
   (`:decay_completed`) to observe results. Protected repos require trusted
-  repo membership via `:authorization` and an idle write lane.
+  repo membership via `:authorization` and an idle write lane. Returns
+  `{:error, %AccessError{reason: :maintenance_busy}}` while another
+  maintenance task runs.
 
   ## Options
 
@@ -548,7 +568,8 @@ defmodule Mnemosyne do
   carry stale link IDs. Returns immediately; repair runs in the background.
   Subscribe to Notifier events (`:repair_completed`) to observe results.
   Protected repos require `:authorization` with trusted repo membership
-  and an idle write lane.
+  and an idle write lane. Returns `{:error, %AccessError{reason:
+  :maintenance_busy}}` while another maintenance task runs.
 
   ## Options
 
@@ -569,7 +590,8 @@ defmodule Mnemosyne do
   and penalizes nodes whose source embeddings diverge from the abstract
   node's embedding. Returns immediately; validation runs in the background.
   Protected repos require `:authorization` with trusted repo membership
-  and an idle write lane.
+  and an idle write lane. Returns `{:error, %AccessError{reason:
+  :maintenance_busy}}` while another maintenance task runs.
   """
   @spec validate_episodic(String.t(), keyword()) ::
           :ok | {:error, Mnemosyne.Errors.error()}

@@ -110,7 +110,8 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
   aliases equal to the label. A label that normalizes to nothing is kept as
   stored.
   """
-  @spec normalize_tag(%{label: String.t(), aliases: [String.t()]}) :: map()
+  @spec normalize_tag(%{optional(atom()) => term(), label: String.t(), aliases: [String.t()]}) ::
+          map()
   def normalize_tag(tag) do
     case TagKeys.normalize(tag.label) do
       "" ->

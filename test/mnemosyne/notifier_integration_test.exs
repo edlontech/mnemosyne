@@ -104,6 +104,12 @@ defmodule Mnemosyne.NotifierIntegrationTest do
       repo_id = unique_repo_id()
       pid = start_store(tmp_dir, repo_id: repo_id)
 
+      Mimic.stub(Mnemosyne.MockLLM, :chat_structured, fn _messages, _schema, _opts ->
+        {:ok, %Mnemosyne.LLM.Response{content: %{match: 0}, model: "mock:test", usage: %{}}}
+      end)
+
+      Mimic.allow(Mnemosyne.MockLLM, self(), pid)
+
       changeset =
         Changeset.new()
         |> Changeset.add_node(%Tag{id: "t1", label: "MCP"})
@@ -134,6 +140,13 @@ defmodule Mnemosyne.NotifierIntegrationTest do
     test "emits {:consolidation_completed, stats, metadata} on success", %{tmp_dir: tmp_dir} do
       repo_id = unique_repo_id()
       pid = start_store(tmp_dir, repo_id: repo_id)
+
+      Mimic.stub(Mnemosyne.MockLLM, :chat_structured, fn _messages, _schema, _opts ->
+        content = %{merged_statement: "", relationship: "WEAK_RELATED_STITCH_RISK"}
+        {:ok, %Mnemosyne.LLM.Response{content: content, model: "mock:test", usage: %{}}}
+      end)
+
+      Mimic.allow(Mnemosyne.MockLLM, self(), pid)
 
       emb = List.duplicate(0.5, 128)
       emb_similar = List.duplicate(0.5, 127) ++ [0.50001]

@@ -131,7 +131,7 @@ Nodes without an audience (ingested before access control was enabled) are publi
 
 Protected maintenance calls require trusted repo membership via `authorization:`. They are repo-wide operator operations; keep them behind an application administration boundary. Tag/intent deduplication uses the exact ingestion audience, and semantic consolidation selects pairs only within identical audiences; unlabeled nodes belong to the `:repo` audience for both.
 
-Protected maintenance and graph commits do not overlap. A maintenance request returns `AccessError` with reason `:maintenance_busy` when another maintenance task, write, or ingestion is active. An ingestion started during maintenance can extract concurrently, but its commit waits until maintenance finishes. Unrestricted repos retain their existing lane behavior.
+A protected maintenance trigger returns `AccessError` with reason `:maintenance_busy` when another trigger, write or ingestion is active. Legacy operations hold the write lane until completion. Incremental consolidation runs model calls outside the lane, so new commits can proceed. A late decision must still match its lease and observed revisions. Synchronous `Mnemosyne.Maintenance` calls also require trusted membership, including `pending/2`.
 
 Audiences persist with node metadata, including through DETS restarts. Custom backends must preserve `NodeMetadata.audience` during usage updates and merges, reject changes to an assigned audience, and persist ingestion metadata and receipts according to the existing commit contract. Metadata without the field is treated as public (`:repo`).
 

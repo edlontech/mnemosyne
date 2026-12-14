@@ -4,6 +4,9 @@ defmodule Mnemosyne.Notifier do
 
   Implementations receive real-time events about graph changes, trajectory ingestion,
   recall, and maintenance operations.
+
+  Consolidation events from a bounded compatibility trigger carry `remaining?`
+  in their metadata: `true` when more work could be claimed right away.
   """
 
   require Logger
@@ -12,7 +15,8 @@ defmodule Mnemosyne.Notifier do
           optional(:repo_id) => String.t() | nil,
           optional(:source_id) => String.t() | nil,
           optional(:trace) => struct() | nil,
-          optional(:node_ids) => [String.t()]
+          optional(:node_ids) => [String.t()],
+          optional(:remaining?) => boolean()
         }
 
   @type event ::

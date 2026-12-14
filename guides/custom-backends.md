@@ -116,6 +116,16 @@ The returned receipt is authoritative. This final check must remain correct when
 
 Ingestion records are permanent control records outside graph nodes. `delete_nodes/2`, decay, consolidation, and graph repair must not remove them. Consequently, retrying a source after its graph nodes were deleted returns the original receipt and does not recreate those nodes.
 
+## Incremental Maintenance
+
+`Mnemosyne.MaintenanceBackend` is a separate, optional capability. Implement every callback before advertising support. `maintenance_execution/0` returns `:store` for local mutable state or `:caller` for an immutable connection context. The store authorizes access. Core evaluates bounded projections and calls models outside storage operations.
+
+- Resolve exact scoped label and alias owners at commit. Rewrite links and metadata, then remove replaced additions from the receipt before storing it. `apply_changeset/2` must also persist metadata. Record pending generations with every material change, including deletes and changed prompt evidence, but not equal replays or access-only updates.
+- Claim work just before use. Scope candidate and prompt evidence by tenant, repo and audience before ranking or limiting. Check token, expiry, generation and observed revisions for both a merge and a negative decision. Commit the merge, current counters, edge transfer, invalidations and acknowledgement together. Return `{:error, :stale}` for conditional conflicts. Release only the owned generation on failure.
+- Implement the optional `GraphBackend.record_access/3` to increment counters atomically against concurrent merges. Without it, the store reads and rewrites metadata.
+
+Legacy backends retain exact reuse in the store and legacy tag and semantic triggers. The new [batch APIs](graph-maintenance.md#run-one-batch) return `{:error, :unsupported_backend}`. **Intent similarity is deferred for every backend.** Implement this capability to process deferred intents; there is no automatic inline fallback.
+
 ## Payload Fingerprint
 
 Current payload identity is SHA-256 over deterministic Erlang external term format for this exact tuple:
