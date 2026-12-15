@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.12.0-rc.0](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.11.0...mnemosyne-v0.12.0-rc.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **intent-merger:** remove the unused write-time merge/2 and its telemetry event
+* **maintenance:** bound legacy triggers and report busy admission
+* **ingestion:** defer intent similarity until maintenance
+
+### Features
+
+* **in-memory:** persist pending generations alongside DETS records ([2faa93b](https://github.com/edlontech/mnemosyne/commit/2faa93b12a7e47fedf80150a4288f9a083fefbd6))
+* **in-memory:** support scoped incremental graph maintenance ([bf36ded](https://github.com/edlontech/mnemosyne/commit/bf36ded027d34cc75e7fdbbee7474d9798f84c57))
+* **ingestion:** defer intent similarity until maintenance ([7f475a1](https://github.com/edlontech/mnemosyne/commit/7f475a192ccdb59bcc22e27cec2a33961b9184ca))
+* **maintenance:** bound legacy triggers and report busy admission ([86c954b](https://github.com/edlontech/mnemosyne/commit/86c954b055e6153ceb5da3dd2e91b72538100894))
+* **maintenance:** define incremental backend and batch contracts ([6bab926](https://github.com/edlontech/mnemosyne/commit/6bab926bace7efdf49d1283d60fc79e616f05901))
+* **maintenance:** expose authorized batch and backlog APIs ([b1ae0f0](https://github.com/edlontech/mnemosyne/commit/b1ae0f0e0183684144e11454674b269d622e5ab2))
+* **maintenance:** run one retryable batch synchronously ([6bc9a42](https://github.com/edlontech/mnemosyne/commit/6bc9a426ac9c7e7f25edf5bf6f7c41779b9079e0))
+
+
+### Bug Fixes
+
+* **maintenance:** report busy while a legacy pass waits behind a write ([61626e7](https://github.com/edlontech/mnemosyne/commit/61626e71c5db1e94c24d99f8470a9446985ad2f6))
+
+
+### Code Refactoring
+
+* **intent-merger:** remove the unused write-time merge/2 and its telemetry event ([f80f69c](https://github.com/edlontech/mnemosyne/commit/f80f69c6113943c9c654b9bdd9558e717ac33094))
+
 ## [0.11.0](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.10.0...mnemosyne-v0.11.0) (2026-12-11)
 
 
