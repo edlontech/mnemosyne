@@ -1,0 +1,61 @@
+name: Promote RC
+
+# Use a temporary branch because GitHub deletes merged PR branches.
+# Keep Release-As in both the commit and PR body for rebase and squash merges.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-rc
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_KEY }}
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Open RC promotion PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          rc_version=$(git show origin/rc:.release-please-manifest.json | jq -r '.["."]')
+          stable="${rc_version%%-*}"
+          if [ "$stable" = "$rc_version" ]; then
+            echo "rc is at $rc_version, which is not a prerelease; nothing to promote" >&2
+            exit 1
+          fi
+
+          branch="promote-rc/${rc_version}"
+          pr=$(gh pr list --base main --head "$branch" --json url --jq '.[0].url // empty')
+          if [ -n "$pr" ]; then
+            echo "Promotion PR already open: $pr"
+            exit 0
+          fi
+
+          title="chore: promote mnemosyne ${rc_version} to stable"
+          footer="Release-As: ${stable}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git merge --squash origin/rc
+          git commit -m "$title" -m "$footer"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title "$title" --body "$footer"
