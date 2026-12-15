@@ -6,9 +6,10 @@ defmodule Mnemosyne.MemoryStore do
   - **Write lane**: serialized queue for changesets, ingestion commits, and deletions.
     Only one write runs at a time; others enqueue.
   - **Maintenance lane**: single slot for consolidation (semantic or tag), decay,
-    validation and repair operations. A trigger that finds the slot occupied, or
-    a protected repo with an active write or ingestion, gets an `AccessError`
-    with reason `:maintenance_busy`; nothing is queued or silently dropped.
+    validation and repair operations. A trigger that finds the slot occupied or
+    promised to a pass waiting behind a write, or a protected repo with an
+    active write or ingestion, gets an `AccessError` with reason
+    `:maintenance_busy`; nothing is silently dropped.
   - **Recall lane**: multiple concurrent retrieval+reasoning tasks (unchanged).
 
   Changeset and node-deletion tasks return deltas. Commits, forgets and legacy
@@ -1023,13 +1024,10 @@ defmodule Mnemosyne.MemoryStore do
              Keyword.get(opts, :authorization),
              state.repo_id
            ) do
-      protected_write =
-        state.access_control && (state.write_active || map_size(state.pending_ingestions) > 0)
-
       {module, _} = state.backend
 
       cond do
-        state.maintenance_active || state.trigger_active || protected_write ->
+        maintenance_busy?(state) ->
           {:error, AccessError.exception(reason: :maintenance_busy)}
 
         Map.has_key?(@trigger_batches, operation) and capable?(module) ->
@@ -1039,6 +1037,16 @@ defmodule Mnemosyne.MemoryStore do
           {:ok, enqueue_or_dispatch_write({:legacy_maintenance, operation, opts}, state)}
       end
     end
+  end
+
+  # A legacy pass waiting behind a write already owns the slot.
+  defp maintenance_busy?(state) do
+    protected_write? =
+      state.access_control != nil and
+        (state.write_active != nil or map_size(state.pending_ingestions) > 0)
+
+    state.maintenance_active != nil or state.trigger_active != nil or protected_write? or
+      :queue.any(&match?({:legacy_maintenance, _, _}, &1), state.write_queue)
   end
 
   # The batch reaches the backend through the write lane, so it must not hold that lane.

@@ -144,6 +144,38 @@ defmodule Mnemosyne.MaintenanceTriggerTest do
     assert_receive {:legacy, _}, 1_000
   end
 
+  test "a legacy pass waiting behind a write occupies the slot" do
+    {:ok, _store} = open(TestLegacyBackend)
+    owner = self()
+
+    stub(InMemory, :get_nodes_by_type, fn types, state ->
+      send(owner, {:writing, self()})
+
+      receive do
+        :resume -> Mimic.call_original(InMemory, :get_nodes_by_type, [types, state])
+      end
+    end)
+
+    stub(TagConsolidator, :consolidate, fn opts ->
+      send(owner, :legacy)
+      {:ok, %{checked: 0, deleted: 0, merged: 0, deleted_ids: []}, opts[:backend]}
+    end)
+
+    tag = %Tag{id: "tag", label: "MCP"}
+    :ok = Mnemosyne.apply_changeset("repo", %Changeset{additions: [tag]}, @opts)
+    assert_receive {:writing, writer}, 1_000
+
+    assert :ok = Mnemosyne.consolidate_tags("repo", @opts)
+
+    assert {:error, %AccessError{reason: :maintenance_busy}} =
+             Mnemosyne.consolidate_tags("repo", @opts)
+
+    send(writer, :resume)
+    assert_receive {:notified, "repo", {:tag_consolidation_completed, _, _}}, 1_000
+    assert_received :legacy
+    refute_received :legacy
+  end
+
   test "caller-owned backends run the trigger outside the store and a crash frees the slot" do
     {:ok, store} = open(CallerBackend)
 
