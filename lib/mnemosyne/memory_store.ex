@@ -40,6 +40,7 @@ defmodule Mnemosyne.MemoryStore do
   alias Mnemosyne.Graph.Node
   alias Mnemosyne.IngestionReceipt
   alias Mnemosyne.Maintenance
+  alias Mnemosyne.Maintenance.Runner
   alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.ModelCall.Context
   alias Mnemosyne.NodeMetadata
@@ -444,6 +445,8 @@ defmodule Mnemosyne.MemoryStore do
 
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    crashed = {:error, PipelineError.exception(reason: {:task_crashed, reason})}
+
     cond do
       match?({^ref, _}, state.write_active) ->
         handle_write_crash(ref, reason, state)
@@ -452,18 +455,10 @@ defmodule Mnemosyne.MemoryStore do
         handle_maintenance_crash(ref, reason, state)
 
       match?({^ref, _}, state.trigger_active) ->
-        finish_trigger(
-          ref,
-          {:error, PipelineError.exception(reason: {:task_crashed, reason})},
-          state
-        )
+        finish_trigger(ref, crashed, state)
 
       Map.has_key?(state.batch_tasks, ref) ->
-        finish_batch(
-          ref,
-          {:error, PipelineError.exception(reason: {:task_crashed, reason})},
-          state
-        )
+        finish_batch(ref, crashed, state)
 
       Map.has_key?(state.ingestion_tasks, ref) ->
         handle_ingestion_crash(ref, reason, state)
@@ -770,15 +765,15 @@ defmodule Mnemosyne.MemoryStore do
   end
 
   defp deduplicate_tags(changeset, {module, _} = backend, opts) do
-    owners =
+    lookup_backend =
       cond do
         capable?(module) -> {:ok, nil}
         Keyword.get(opts, :access_control) -> View.scope(backend, Keyword.fetch!(opts, :audience))
         true -> {:ok, backend}
       end
 
-    with {:ok, owners} <- owners do
-      TagDeduplicator.deduplicate(changeset, Keyword.put(opts, :backend, owners))
+    with {:ok, lookup_backend} <- lookup_backend do
+      TagDeduplicator.deduplicate(changeset, Keyword.put(opts, :backend, lookup_backend))
     end
   end
 
@@ -983,20 +978,19 @@ defmodule Mnemosyne.MemoryStore do
   defp batch_execution(:pending, _opts, dispatch, _state), do: fn -> dispatch.(:pending, []) end
 
   defp batch_execution(op, opts, dispatch, state) do
-    operation = %{
-      tags: :consolidate_tags,
-      intents: :consolidate_intents,
-      semantics: :consolidate_semantics
-    }
+    trusted = [
+      config: state.config,
+      llm: state.llm,
+      embedding: state.embedding,
+      model_context: model_context(state, consolidation(op))
+    ]
 
-    context =
-      Map.merge(Map.take(state, [:config, :llm, :embedding]), %{
-        dispatch: dispatch,
-        model_context: model_context(state, Map.fetch!(operation, op))
-      })
-
-    fn -> Maintenance.run_batch(op, opts, context) end
+    fn -> Runner.run(op, opts ++ trusted, dispatch) end
   end
+
+  defp consolidation(:tags), do: :consolidate_tags
+  defp consolidation(:intents), do: :consolidate_intents
+  defp consolidation(:semantics), do: :consolidate_semantics
 
   @batch_callbacks MaintenanceBackend.behaviour_info(:callbacks) -- [maintenance_execution: 0]
 
@@ -1573,8 +1567,13 @@ defmodule Mnemosyne.MemoryStore do
     Notifier.safe_notify(
       state.notifier,
       state.repo_id,
-      {event, Map.take(result, [:checked, :deleted, :merged, :deleted_ids]),
-       Map.take(result, [:remaining?])}
+      {event,
+       %{
+         checked: result.checked,
+         deleted: result.deleted,
+         merged: result.merged,
+         deleted_ids: result.deleted_ids
+       }, Map.take(result, [:remaining?])}
     )
   end
 

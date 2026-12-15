@@ -89,7 +89,7 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     {rewrites, _first_ids} =
       Enum.reduce(additions, {%{}, %{}}, fn
         %Tag{id: id, label: label}, {rewrites, first_ids} ->
-          key = {audience(changeset.metadata, id), label}
+          key = {NodeMetadata.audience(changeset.metadata, id), label}
 
           case Map.fetch(first_ids, key) do
             {:ok, first_id} -> {Map.put(rewrites, id, first_id), first_ids}
@@ -128,15 +128,13 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
     rewrites =
       for %Tag{id: id, label: label} <- changeset.additions,
           owner_id = Map.get(owners, TagKeys.normalize(label)),
-          owner_id != nil,
-          audience(changeset.metadata, id) == audience(owner_metadata, owner_id),
+          NodeMetadata.audience(changeset.metadata, id) ==
+            NodeMetadata.audience(owner_metadata, owner_id),
           into: %{},
           do: {id, owner_id}
 
     rewrite(changeset, rewrites, current_metadata)
   end
-
-  defp audience(metadata, id), do: metadata |> Map.get(id, %{}) |> Map.get(:audience) || :repo
 
   @doc false
   @spec rewrite(Changeset.t(), %{String.t() => String.t()}, %{String.t() => NodeMetadata.t()}) ::
@@ -171,7 +169,6 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
 
     for {id, _target_id} <- rewrites,
         target_id = final_target(rewrites, id, [id]),
-        target_id != nil,
         into: %{},
         do: {id, target_id}
   end

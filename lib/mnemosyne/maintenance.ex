@@ -12,7 +12,6 @@ defmodule Mnemosyne.Maintenance do
 
   alias Mnemosyne.Errors.Framework.NotFoundError
   alias Mnemosyne.Maintenance.Result
-  alias Mnemosyne.Maintenance.Runner
   alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.Pipeline.SemanticConsolidator
 
@@ -37,20 +36,30 @@ defmodule Mnemosyne.Maintenance do
   end
 
   defp request(repo_id, op, opts) do
-    with true <- Keyword.keyword?(opts),
-         sup = Keyword.get(opts, :supervisor, Mnemosyne.Supervisor),
-         true <- is_atom(sup) and sup not in [nil, true, false],
-         registry when is_pid(registry) <-
-           Process.whereis(Mnemosyne.Supervisor.repo_registry_name(sup)),
-         {:ok, pid} <- Mnemosyne.lookup_repo(repo_id, opts) do
+    with {:ok, pid} <- locate(repo_id, opts) do
       case GenServer.call(pid, {:maintenance_batch, op, opts}, :infinity) do
         {:caller, execute} -> execute.()
         reply -> reply
       end
+    end
+  end
+
+  # A supervisor that is not running has no repos, rather than crashing the lookup.
+  defp locate(repo_id, opts) do
+    with {:ok, sup} <- supervisor(opts) do
+      if Process.whereis(Mnemosyne.Supervisor.repo_registry_name(sup)),
+        do: Mnemosyne.lookup_repo(repo_id, opts),
+        else: {:error, NotFoundError.exception(resource: :repo, id: repo_id)}
+    end
+  end
+
+  defp supervisor(opts) do
+    with true <- Keyword.keyword?(opts),
+         sup when is_atom(sup) and sup not in [nil, true, false] <-
+           Keyword.get(opts, :supervisor, Mnemosyne.Supervisor) do
+      {:ok, sup}
     else
-      nil -> {:error, NotFoundError.exception(resource: :repo, id: repo_id)}
-      false -> {:error, :invalid_options}
-      {:error, _} = error -> error
+      _ -> {:error, :invalid_options}
     end
   end
 
@@ -60,15 +69,18 @@ defmodule Mnemosyne.Maintenance do
   def options(op, opts) do
     with true <- Keyword.keyword?(opts),
          {:ok, parsed} <- Keyword.validate(opts, [:authorization, :supervisor] ++ defaults(op)),
-         size = Keyword.get(parsed, :batch_size, 1),
-         true <- is_integer(size) and size in 1..1_000,
-         threshold = Keyword.get(parsed, :threshold, 0),
-         true <- is_number(threshold) and threshold >= 0 and threshold <= 1 do
-      {:ok, Keyword.take(parsed, [:batch_size, :threshold])}
+         settings = Keyword.take(parsed, [:batch_size, :threshold]),
+         true <- Enum.all?(settings, &valid?/1) do
+      {:ok, settings}
     else
       _ -> {:error, :invalid_options}
     end
   end
+
+  defp valid?({:batch_size, size}), do: size in 1..1_000
+
+  defp valid?({:threshold, threshold}),
+    do: is_number(threshold) and threshold >= 0 and threshold <= 1
 
   defp defaults(:pending), do: []
 
@@ -76,14 +88,4 @@ defmodule Mnemosyne.Maintenance do
     do: [batch_size: 25, threshold: SemanticConsolidator.default_threshold()]
 
   defp defaults(op) when op in [:tags, :intents], do: [batch_size: 50]
-
-  @doc false
-  @spec run_batch(MaintenanceBackend.op(), keyword(), map()) ::
-          {:ok, {Result.t(), [String.t()]}} | {:error, term()}
-  def run_batch(op, opts, context) do
-    with {:ok, opts} <- options(op, opts) do
-      trusted = Map.take(context, [:config, :embedding, :llm, :model_context])
-      Runner.run(op, Keyword.merge(opts, Map.to_list(trusted)), context.dispatch)
-    end
-  end
 end

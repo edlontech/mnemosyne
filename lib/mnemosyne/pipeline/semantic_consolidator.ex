@@ -70,9 +70,7 @@ defmodule Mnemosyne.Pipeline.SemanticConsolidator do
 
       candidate_pairs =
         sem_nodes
-        |> Enum.group_by(fn node ->
-          all_meta |> Map.get(NodeProtocol.id(node), %{}) |> Map.get(:audience) || :repo
-        end)
+        |> Enum.group_by(&NodeMetadata.audience(all_meta, NodeProtocol.id(&1)))
         |> Enum.flat_map(fn {_audience, nodes} -> find_candidate_pairs(nodes, threshold) end)
 
       {merge_cs, meta_updates, loser_ids, merged_count} =

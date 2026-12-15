@@ -77,7 +77,7 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
       rewrites =
         tags
         |> Enum.sort_by(& &1.id)
-        |> Enum.group_by(&audience(all_meta, &1.id))
+        |> Enum.group_by(&NodeMetadata.audience(all_meta, &1.id))
         |> Enum.reduce(%{}, fn {_audience, group}, acc ->
           Map.merge(acc, find_merges(group, propositions, opts))
         end)
@@ -102,8 +102,6 @@ defmodule Mnemosyne.Pipeline.TagConsolidator do
       end
     end
   end
-
-  defp audience(all_meta, id), do: all_meta |> Map.get(id, %{}) |> Map.get(:audience) || :repo
 
   @doc """
   Normalizes the label and aliases of `tag`, dropping empty aliases and

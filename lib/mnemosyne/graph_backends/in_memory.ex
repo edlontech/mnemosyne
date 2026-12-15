@@ -20,7 +20,6 @@ defmodule Mnemosyne.GraphBackends.InMemory do
   alias Mnemosyne.GraphBackends.InMemory.Maintenance
   alias Mnemosyne.GraphBackends.InMemory.Work
   alias Mnemosyne.GraphBackends.Persistence.DETS
-  alias Mnemosyne.Pipeline.TagDeduplicator
 
   defstruct work: %Work{},
             leases: %{},
@@ -169,7 +168,7 @@ defmodule Mnemosyne.GraphBackends.InMemory do
   defp insert_ingestion(record, changeset, state) do
     with :ok <- preserve_audiences(changeset.metadata, state.metadata) do
       provisional = Enum.map(changeset.additions, & &1.id)
-      changeset = changeset |> TagDeduplicator.batch() |> prepare_changeset(state)
+      changeset = prepare_changeset(changeset, state)
       removed = provisional -- Enum.map(changeset.additions, & &1.id)
       receipt = %{record.receipt | node_ids: record.receipt.node_ids -- removed}
       record = %{record | receipt: receipt}

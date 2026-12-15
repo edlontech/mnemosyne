@@ -154,10 +154,7 @@ defmodule Mnemosyne.GraphBackends.InMemory.Work do
 
   defp entries(work, ids) do
     Enum.map(ids, fn id ->
-      pending =
-        for {op, generations} <- work.pending, Map.has_key?(generations, id), into: %{} do
-          {op, generations[id]}
-        end
+      pending = for {op, %{^id => generation}} <- work.pending, into: %{}, do: {op, generation}
 
       {id,
        %{

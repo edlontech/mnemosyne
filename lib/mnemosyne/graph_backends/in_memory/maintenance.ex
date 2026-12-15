@@ -145,15 +145,10 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
 
   # Only policy-approved fields are patches. Edges and metadata come from the live graph.
   def merge_changeset(item, %{survivor: keep, loser: drop} = decision, state) do
-    with true <-
-           keep != drop and Map.has_key?(item.dependencies, keep) and
-             Map.has_key?(item.dependencies, drop),
-         %{__struct__: type} = survivor <- state.graph.nodes[keep],
-         %{__struct__: ^type} = loser <- state.graph.nodes[drop],
-         true <- type == %{tags: Tag, semantics: Semantic, intents: Intent}[item.operation],
-         true <-
-           audience(state, keep) == audience(state, drop) and
-             audience(state, keep) == audience(state, item.id) do
+    survivor = state.graph.nodes[keep]
+    loser = state.graph.nodes[drop]
+
+    if mergeable?(item, survivor, loser, state) do
       survivor = Map.merge(survivor, Map.take(decision, patch_fields(survivor)))
       links = transfer_links(state, keep, loser)
 
@@ -166,9 +161,24 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
 
       {:ok, %Changeset{additions: [survivor], links: links, metadata: meta}}
     else
-      _ -> {:error, :stale}
+      {:error, :stale}
     end
   end
+
+  defp mergeable?(item, %{id: keep} = survivor, %{id: drop} = loser, state) do
+    keep != drop and
+      is_map_key(item.dependencies, keep) and is_map_key(item.dependencies, drop) and
+      operation(survivor) == item.operation and operation(loser) == item.operation and
+      audience(state, keep) == audience(state, drop) and
+      audience(state, keep) == audience(state, item.id)
+  end
+
+  defp mergeable?(_item, _survivor, _loser, _state), do: false
+
+  defp operation(%Tag{}), do: :tags
+  defp operation(%Intent{}), do: :intents
+  defp operation(%Semantic{}), do: :semantics
+  defp operation(_node), do: nil
 
   # Raw node replacements can carry a link on just one endpoint.
   defp transfer_links(state, keep, loser) do
@@ -266,11 +276,9 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
 
     work =
       Enum.reduce(affected, after_state.work, fn id, work ->
-        case after_state.graph.nodes[id] do
-          %Tag{} -> Work.touch(work, :tags, id)
-          %Intent{} -> Work.touch(work, :intents, id)
-          %Semantic{} -> Work.touch(work, :semantics, id)
-          _ -> Work.remove(work, id)
+        case operation(after_state.graph.nodes[id]) do
+          nil -> Work.remove(work, id)
+          op -> Work.touch(work, op, id)
         end
       end)
 
@@ -309,14 +317,12 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
   defp affected(state, %Intent{} = intent),
     do: [intent.id | Enum.map(scoped(state, :intent, intent), & &1.id)]
 
-  defp affected(state, %Semantic{} = fact) do
-    tags = Enum.filter(members(state, fact), &is_struct(&1, Tag))
-    [fact.id | Enum.flat_map(tags, &affected(state, &1))]
-  end
+  defp affected(state, %Semantic{} = fact), do: [fact.id | tag_neighborhoods(state, fact)]
+  defp affected(state, node), do: tag_neighborhoods(state, node)
 
-  defp affected(state, node),
-    do:
-      Enum.flat_map(Enum.filter(members(state, node), &is_struct(&1, Tag)), &affected(state, &1))
+  defp tag_neighborhoods(state, node) do
+    for %Tag{} = tag <- members(state, node), id <- affected(state, tag), do: id
+  end
 
   defp members(state, node) do
     for id <- NodeProtocol.links(node, :membership),
@@ -343,5 +349,5 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
     end)
   end
 
-  defp audience(state, id), do: Map.get(Map.get(state.metadata, id, %{}), :audience) || :repo
+  defp audience(state, id), do: NodeMetadata.audience(state.metadata, id)
 end

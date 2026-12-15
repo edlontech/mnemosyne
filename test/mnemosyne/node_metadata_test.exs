@@ -126,4 +126,17 @@ defmodule Mnemosyne.NodeMetadataTest do
       assert merged.audience == :repo
     end
   end
+
+  test "audience/2 counts a missing entry or a nil audience as :repo" do
+    scoped = [{"team", "a"}]
+
+    metadata = %{
+      "scoped" => NodeMetadata.new(audience: scoped),
+      "unlabeled" => NodeMetadata.new()
+    }
+
+    assert NodeMetadata.audience(metadata, "scoped") == scoped
+    assert NodeMetadata.audience(metadata, "unlabeled") == :repo
+    assert NodeMetadata.audience(metadata, "missing") == :repo
+  end
 end

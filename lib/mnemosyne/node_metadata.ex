@@ -81,6 +81,18 @@ defmodule Mnemosyne.NodeMetadata do
 
   defp earliest(a, b), do: if(DateTime.compare(a, b) == :lt, do: a, else: b)
 
+  @doc """
+  Returns the audience of node `id` in a metadata map keyed by node ID. A
+  missing entry or a `nil` audience counts as `:repo`.
+  """
+  @spec audience(%{String.t() => t()}, String.t()) :: :repo | [{String.t(), String.t()}]
+  def audience(metadata, id) do
+    case metadata do
+      %{^id => %{audience: audience}} when audience != nil -> audience
+      _ -> :repo
+    end
+  end
+
   @doc "Increments access count and updates last accessed timestamp."
   @spec record_access(t()) :: t()
   def record_access(%__MODULE__{} = meta) do

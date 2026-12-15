@@ -152,17 +152,19 @@ defmodule Mnemosyne.Maintenance.Policy do
   # The short label is judged against its fuller tags in the evidence.
   defp orient(subject, entries) do
     case fuller_than(subject, entries) do
-      [] ->
-        entries
-        |> Enum.filter(&TagKeys.candidate?(&1.tokens, subject.tokens))
-        |> Enum.min_by(& &1.fuzzy_rank, fn -> nil end)
-        |> case do
-          nil -> nil
-          short -> {short, fuller_than(short, [subject | entries])}
-        end
+      [] -> orient_shorter(subject, entries)
+      fuller -> {subject, fuller}
+    end
+  end
 
-      fuller ->
-        {subject, fuller}
+  defp orient_shorter(subject, entries) do
+    case Enum.filter(entries, &TagKeys.candidate?(&1.tokens, subject.tokens)) do
+      [] ->
+        nil
+
+      shorter ->
+        short = Enum.min_by(shorter, & &1.fuzzy_rank)
+        {short, fuller_than(short, [subject | entries])}
     end
   end
 
