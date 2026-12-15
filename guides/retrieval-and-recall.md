@@ -262,5 +262,5 @@ The `trace` field provides execution metadata: classified mode, generated tags, 
 
 - [Core Concepts](core-concepts.md) - understand the knowledge graph structure
 - [Extraction Profiles](extraction-profiles.md) - domain-specific tuning for extraction and retrieval
-- [Graph Maintenance](graph-maintenance.md) - consolidation and decay
+- [Graph Maintenance](graph-maintenance.md) - node decay, episodic validation, and graph repair
 - [Custom Backends](custom-backends.md) - implement your own graph backend with optimized queries

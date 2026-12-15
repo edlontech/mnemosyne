@@ -42,13 +42,8 @@ defmodule Mnemosyne.Telemetry do
 
   ### Maintenance
   - `[:mnemosyne, :decay, :prune, :start | :stop | :exception]`
-  - `[:mnemosyne, :consolidator, :consolidate, :start | :stop | :exception]`
-  - `[:mnemosyne, :tag_consolidator, :consolidate, :start | :stop | :exception]`
   - `[:mnemosyne, :episodic_validation, :validate, :start | :stop | :exception]`
   - `[:mnemosyne, :graph_repair, :repair, :start | :stop | :exception]`
-  - `[:mnemosyne, :maintenance, :batch, :start | :stop | :exception]`
-    - Stop measurements: `checked`, `merged`, `skipped`, `stale`, `failures`, `model_calls`
-    - Metadata: `repo_id`, `operation`, `status` (stop only)
 
   ### Repository Lifecycle
   - `[:mnemosyne, :repo, :open, :start | :stop | :exception]`
@@ -80,10 +75,7 @@ defmodule Mnemosyne.Telemetry do
     @prefix ++ [:retrieval, :hop_refinement],
     @prefix ++ [:reasoning, :reason],
     @prefix ++ [:tag_deduplicator, :deduplicate],
-    @prefix ++ [:maintenance, :batch],
     @prefix ++ [:decay, :prune],
-    @prefix ++ [:consolidator, :consolidate],
-    @prefix ++ [:tag_consolidator, :consolidate],
     @prefix ++ [:episodic_validation, :validate],
     @prefix ++ [:graph_repair, :repair],
     @prefix ++ [:ingestion, :ingest],

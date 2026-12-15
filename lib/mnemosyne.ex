@@ -227,7 +227,7 @@ defmodule Mnemosyne do
   `:llm_opts` is passed through ingestion LLM stages where used. Ordinary
   trajectory embedding calls use the selected config's embedding options.
   Ingestion never merges intents or calls models after extraction; similar
-  intents are kept until `Mnemosyne.Maintenance.consolidate_intents/2` runs.
+  intents are kept as separate nodes.
   """
   @spec ingest(String.t(), Trajectory.t(), keyword()) ::
           {:ok, IngestionReceipt.t()} | {:error, Mnemosyne.Errors.error()}
@@ -257,7 +257,7 @@ defmodule Mnemosyne do
 
   Removes the receipt's nodes and their metadata, prunes Tags and Intents left
   without links, and deletes the ingestion record so the same `source_id` can
-  be ingested again. Nodes already consolidated or decayed are skipped, and
+  be ingested again. Nodes already deleted or decayed are skipped, and
   routing nodes still linked from other ingestions survive.
 
   Returns `{:error, NotFoundError}` (`resource: :ingestion`) for an unknown
@@ -467,72 +467,6 @@ defmodule Mnemosyne do
   def delete_nodes(repo_id, node_ids, opts \\ []) do
     with {:ok, pid} <- lookup_repo(repo_id, opts) do
       MemoryStore.delete_nodes(pid, node_ids)
-    end
-  end
-
-  @doc """
-  Consolidates near-duplicate semantic nodes in the repo's graph asynchronously.
-
-  Discovers semantically similar nodes via tag-neighbor similarity and merges
-  each pair through an LLM-synthesized statement: the higher-scored node
-  survives with the merged proposition while the other's links and metadata
-  transfer to it. Weakly related pairs are kept separate. Returns immediately;
-  the consolidation runs in the background. Subscribe to Notifier events
-  (`:consolidation_completed`) to observe results. Protected repos require
-  trusted repo membership via `:authorization` and an idle write lane.
-
-  On backends implementing `Mnemosyne.MaintenanceBackend` this trigger runs one
-  bounded batch of `Mnemosyne.Maintenance.consolidate_semantics/2` (default 25
-  items) instead of a full pass. It is not a full re-evaluation, a drain or an
-  awaitable job: its event reports that batch, with `remaining?` in the event
-  metadata, and a failed batch emits no event. Schedule drains with
-  `Mnemosyne.Maintenance`. Other backends keep the full legacy pass.
-
-  Returns `{:error, %AccessError{reason: :maintenance_busy}}` instead of
-  accepting the request while another maintenance task runs.
-
-  ## Options
-
-    * `:supervisor` - Name of the Mnemosyne supervisor. Defaults to `Mnemosyne.Supervisor`.
-    * `:threshold` - similarity a pair must exceed, from 0 to 1 (default `0.7`).
-      Capable backends reject other values with `{:error, :invalid_options}`.
-  """
-  @spec consolidate_semantics(String.t(), keyword()) :: :ok | {:error, term()}
-  def consolidate_semantics(repo_id, opts \\ []) do
-    with {:ok, pid} <- lookup_repo(repo_id, opts) do
-      MemoryStore.consolidate_semantics(pid, opts)
-    end
-  end
-
-  @doc """
-  Merges tags that name the same entity in the repo's graph asynchronously.
-
-  Tags whose labels differ only by case, separators or plural form are merged
-  directly. A tag whose words are a subset of a longer tag ("John" and
-  "John Doe") or that spells its initials ("MCP" and "Model Context Protocol")
-  is merged when the LLM, shown facts linked to both labels, confirms they name
-  the same entity. The longer label survives, receives the other tag's links
-  and metadata, and keeps the merged label as an alias, so later ingestions of
-  that label attach to it without another LLM call. Returns immediately; the
-  consolidation runs in the background. Subscribe to Notifier events
-  (`:tag_consolidation_completed`) to observe results. Protected repos require
-  trusted repo membership via `:authorization` and an idle write lane.
-
-  On backends implementing `Mnemosyne.MaintenanceBackend` this trigger runs one
-  bounded batch of `Mnemosyne.Maintenance.consolidate_tags/2` (default 50
-  items), with the same limits and event metadata as
-  `consolidate_semantics/2`. Other backends keep the full legacy pass. Returns
-  `{:error, %AccessError{reason: :maintenance_busy}}` while another
-  maintenance task runs.
-
-  ## Options
-
-    * `:supervisor` - Name of the Mnemosyne supervisor. Defaults to `Mnemosyne.Supervisor`.
-  """
-  @spec consolidate_tags(String.t(), keyword()) :: :ok | {:error, term()}
-  def consolidate_tags(repo_id, opts \\ []) do
-    with {:ok, pid} <- lookup_repo(repo_id, opts) do
-      MemoryStore.consolidate_tags(pid, opts)
     end
   end
 

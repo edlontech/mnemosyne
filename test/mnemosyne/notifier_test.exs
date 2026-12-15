@@ -51,11 +51,6 @@ defmodule Mnemosyne.NotifierTest do
       assert :ok = Notifier.Noop.notify("repo_1", event)
     end
 
-    test "returns :ok for consolidation_completed" do
-      event = {:consolidation_completed, %{checked: 5, deleted: 1, deleted_ids: ["c"]}, %{}}
-      assert :ok = Notifier.Noop.notify("repo_1", event)
-    end
-
     test "returns :ok for trajectory_ingested" do
       receipt = %IngestionReceipt{
         source_id: "source-1",

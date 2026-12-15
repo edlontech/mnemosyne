@@ -6,11 +6,9 @@ defmodule Mnemosyne.Pipeline.Forget do
   metadata, prunes Tags and Intents left without links (same rule as `Decay`),
   and finally deletes the ingestion record so the source can be ingested again.
 
-  Node IDs from the receipt that no longer exist (consolidated or decayed) are
+  Node IDs from the receipt that no longer exist (for example decayed) are
   skipped. Tags and Intents created by this ingestion survive when another
-  ingestion has since linked to them. A semantic node from this ingestion that
-  absorbed other sources' facts through consolidation is deleted with it; a
-  survivor from another source that absorbed this ingestion's facts stays.
+  ingestion has since linked to them.
   """
 
   alias Mnemosyne.Errors.Framework.NotFoundError

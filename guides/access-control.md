@@ -6,7 +6,7 @@ Access control is opt-in per repo. Protected repos use embedded Cedar policies t
 
 Your application authenticates callers and constructs the `authorization:` map from current, trusted membership data. Never forward a user or agent's claimed repo/group membership directly. An agent acting for a user should receive only the permissions your application delegates to it.
 
-Repo lifecycle/configuration, backend access, adapters, telemetry handlers, and notifier callbacks are trusted operator interfaces. This is an application-level authorization boundary, not a sandbox against arbitrary code running in the same BEAM VM or someone reading backend files. Do not expose lifecycle operations or broadcast raw notifier events to tenants. Ingestion and maintenance use the operator-configured LLM/embedding providers, which must be approved to process sensitive data.
+Repo lifecycle/configuration, backend access, adapters, telemetry handlers, and notifier callbacks are trusted operator interfaces. This is an application-level authorization boundary, not a sandbox against arbitrary code running in the same BEAM VM or someone reading backend files. Do not expose lifecycle operations or broadcast raw notifier events to tenants. Ingestion and recall use LLM and embedding providers, which must be approved to process sensitive data.
 
 Keep the access-control configuration on **every reopen** of a protected repo. Policies are compiled at startup, not persisted with the graph. Supply refreshed membership on each call; an in-flight recall uses the authorization snapshot supplied when it started. There is no cross-request authorization cache.
 
@@ -119,7 +119,7 @@ Actions are `Mnemosyne::Action::"read"` and `Mnemosyne::Action::"ingest"`. All m
 
 Group IDs in Cedar are JSON encodings of `[organization_id, group_id]`; default rules compare these sets with `containsAny` and `containsAll`.
 
-Cedar memory entity IDs identify `{repo, audience, node_type}`, **not actual graph node IDs**. Same-type memories with the same audience must authorize identically, allowing consolidation without changing their readership. Custom policies cannot implement individual-node exceptions through a graph node ID. See `Mnemosyne.AccessControl` for the exact scope-ID encoding.
+Cedar memory entity IDs identify `{repo, audience, node_type}`, **not actual graph node IDs**. Same-type memories with the same audience authorize identically. Custom policies cannot implement individual-node exceptions through a graph node ID. See `Mnemosyne.AccessControl` for the exact scope-ID encoding.
 
 Policies are compiled and schema-validated at repo startup. Invalid policies prevent opening the repo. A missing node audience is evaluated as `:repo`; malformed audiences are denied even by a custom permit-all policy. Evaluation diagnostics and adapter failures fail closed, including when another Cedar policy otherwise permits the request.
 
@@ -129,10 +129,10 @@ Nodes without an audience (ingested before access control was enabled) are publi
 
 ## Maintenance and backends
 
-Protected maintenance calls require trusted repo membership via `authorization:`. They are repo-wide operator operations; keep them behind an application administration boundary. Tag/intent deduplication uses the exact ingestion audience, and semantic consolidation selects pairs only within identical audiences; unlabeled nodes belong to the `:repo` audience for both.
+In a protected repo, [decay, episodic validation, and graph repair](graph-maintenance.md) require trusted repo membership via `authorization:`. They are repo-wide operator operations; keep them behind an application administration boundary. During ingestion, tag reuse matches exact normalized labels against stored labels and aliases within the same audience. Unlabeled tags belong to the `:repo` audience.
 
-A protected maintenance trigger returns `AccessError` with reason `:maintenance_busy` when another trigger, write or ingestion is active. Legacy operations hold the write lane until completion. Incremental consolidation runs model calls outside the lane, so new commits can proceed. A late decision must still match its lease and observed revisions. Synchronous `Mnemosyne.Maintenance` calls also require trusted membership, including `pending/2`.
+A protected maintenance trigger returns `AccessError` with reason `:maintenance_busy` when another such operation is queued or running, or when a write or ingestion is active.
 
-Audiences persist with node metadata, including through DETS restarts. Custom backends must preserve `NodeMetadata.audience` during usage updates and merges, reject changes to an assigned audience, and persist ingestion metadata and receipts according to the existing commit contract. Metadata without the field is treated as public (`:repo`).
+Audiences persist with node metadata, including through DETS restarts. Custom backends must preserve `NodeMetadata.audience` during usage updates and tag reuse, reject changes to an assigned audience, and persist ingestion metadata and receipts according to the existing commit contract. Metadata without the field is treated as public (`:repo`).
 
 The initial implementation enumerates built-in node types through `get_nodes_by_type/2` and materializes a read-only `InMemory` snapshot, using the configured value function for ranking. It does not use a custom backend's native candidate search for protected reads. This costs O(nodes + edges) graph work per view, plus Cedar evaluations, and intentionally avoids a new backend callback protocol. Large or remote backends will need equivalent authorization-aware query support before using this path at scale.

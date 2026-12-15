@@ -30,8 +30,6 @@ defmodule Mnemosyne.MemoryStoreTest do
   alias Mnemosyne.Pipeline.Reasoning.ReasonedMemory
   alias Mnemosyne.Pipeline.RecallResult
   alias Mnemosyne.Pipeline.Retrieval
-  alias Mnemosyne.Pipeline.SemanticConsolidator
-  alias Mnemosyne.Pipeline.TagConsolidator
   alias Mnemosyne.TestLegacyBackend
   alias Mnemosyne.Trajectory
 
@@ -1107,181 +1105,6 @@ defmodule Mnemosyne.MemoryStoreTest do
     end
   end
 
-  describe "consolidate_semantics/2" do
-    test "passes trusted semantic consolidation context", %{tmp_dir: tmp_dir} do
-      test_pid = self()
-      labels = %{environment: "test"}
-
-      stub(SemanticConsolidator, :consolidate, fn opts ->
-        send(test_pid, {:consolidation_opts, opts})
-
-        result = %{checked: 0, deleted: 0, merged: 0, deleted_ids: []}
-        {:ok, result, Keyword.fetch!(opts, :backend)}
-      end)
-
-      pid =
-        start_store(tmp_dir,
-          backend: {TestLegacyBackend, []},
-          repo_id: "maintenance-repo",
-          telemetry_labels: labels
-        )
-
-      :ok =
-        MemoryStore.consolidate_semantics(pid,
-          model_context: :caller_supplied,
-          threshold: 0.9
-        )
-
-      assert_receive {:consolidation_opts, opts}
-      assert opts[:threshold] == 0.9
-
-      assert opts[:model_context] == %Context{
-               repo_id: "maintenance-repo",
-               labels: labels,
-               operation: :consolidate_semantics,
-               source_id: nil
-             }
-    end
-
-    test "consolidates near-duplicate semantic nodes", %{tmp_dir: tmp_dir} do
-      stub(Mnemosyne.MockLLM, :chat_structured, fn _messages, _schema, _opts ->
-        {:ok,
-         %LLM.Response{
-           content: %{merged_statement: "Elixir is great", relationship: "SAME_TOPIC_MERGE_WELL"},
-           model: "mock:test",
-           usage: %{}
-         }}
-      end)
-
-      pid = start_store(tmp_dir)
-
-      emb = List.duplicate(0.5, 128)
-      emb_similar = List.duplicate(0.5, 127) ++ [0.50001]
-
-      tag = %Tag{id: "t1", label: "elixir", links: %{membership: MapSet.new(["s1", "s2"])}}
-
-      sem1 = %Semantic{
-        id: "s1",
-        proposition: "Elixir is great",
-        confidence: 0.9,
-        embedding: emb,
-        links: %{membership: MapSet.new(["t1"])}
-      }
-
-      sem2 = %Semantic{
-        id: "s2",
-        proposition: "Elixir is awesome",
-        confidence: 0.9,
-        embedding: emb_similar,
-        links: %{membership: MapSet.new(["t1"])}
-      }
-
-      meta1 = NodeMetadata.new(created_at: DateTime.utc_now(), access_count: 5)
-      meta2 = NodeMetadata.new(created_at: DateTime.utc_now(), access_count: 0)
-
-      changeset =
-        Changeset.new()
-        |> Changeset.add_node(tag)
-        |> Changeset.add_node(sem1)
-        |> Changeset.add_node(sem2)
-        |> Changeset.put_metadata("s1", meta1)
-        |> Changeset.put_metadata("s2", meta2)
-
-      :ok = MemoryStore.apply_changeset(pid, changeset)
-
-      assert_eventually(length(Graph.nodes_by_type(MemoryStore.get_graph(pid), :semantic)) == 2)
-
-      :ok = MemoryStore.consolidate_semantics(pid)
-
-      assert_eventually(length(Graph.nodes_by_type(MemoryStore.get_graph(pid), :semantic)) == 1)
-    end
-
-    test "handles empty graph without error", %{tmp_dir: tmp_dir} do
-      pid = start_store(tmp_dir)
-
-      :ok = MemoryStore.consolidate_semantics(pid)
-      assert %Graph{} = MemoryStore.get_graph(pid)
-    end
-
-    test "reports a concurrent request as busy without crashing", %{tmp_dir: tmp_dir} do
-      pid = start_store(tmp_dir)
-      request = {:maintenance, :consolidate_semantics, []}
-
-      :sys.suspend(pid)
-      first = :gen_server.send_request(pid, request)
-      second = :gen_server.send_request(pid, request)
-      :sys.resume(pid)
-
-      assert {:reply, :ok} = :gen_server.receive_response(first, 1_000)
-
-      assert {:reply, {:error, %Mnemosyne.Errors.Invalid.AccessError{reason: :maintenance_busy}}} =
-               :gen_server.receive_response(second, 1_000)
-
-      assert %Graph{} = MemoryStore.get_graph(pid)
-    end
-  end
-
-  describe "consolidate_tags/2" do
-    test "passes trusted tag consolidation context", %{tmp_dir: tmp_dir} do
-      test_pid = self()
-      labels = %{environment: "test"}
-
-      stub(TagConsolidator, :consolidate, fn opts ->
-        send(test_pid, {:consolidation_opts, opts})
-
-        result = %{checked: 0, deleted: 0, merged: 0, deleted_ids: []}
-        {:ok, result, Keyword.fetch!(opts, :backend)}
-      end)
-
-      pid =
-        start_store(tmp_dir,
-          backend: {TestLegacyBackend, []},
-          repo_id: "maintenance-repo",
-          telemetry_labels: labels
-        )
-
-      :ok = MemoryStore.consolidate_tags(pid, model_context: :caller_supplied)
-
-      assert_receive {:consolidation_opts, opts}
-      assert {TestLegacyBackend, _} = opts[:backend]
-      assert %Config{} = opts[:config]
-      assert opts[:llm] == Mnemosyne.MockLLM
-      assert opts[:embedding] == Mnemosyne.MockEmbedding
-
-      assert opts[:model_context] == %Context{
-               repo_id: "maintenance-repo",
-               labels: labels,
-               operation: :consolidate_tags,
-               source_id: nil
-             }
-    end
-
-    test "merges duplicate tags", %{tmp_dir: tmp_dir} do
-      stub(Mnemosyne.MockLLM, :chat_structured, fn _messages, _schema, _opts ->
-        {:ok, %LLM.Response{content: %{match: 1}, model: "mock:test", usage: %{}}}
-      end)
-
-      pid = start_store(tmp_dir)
-
-      changeset =
-        Changeset.new()
-        |> Changeset.add_node(%Tag{id: "t1", label: "MCP"})
-        |> Changeset.add_node(%Tag{id: "t2", label: "Model Context Protocol"})
-
-      :ok = MemoryStore.apply_changeset(pid, changeset)
-      assert_eventually(length(Graph.nodes_by_type(MemoryStore.get_graph(pid), :tag)) == 2)
-
-      :ok = MemoryStore.consolidate_tags(pid)
-
-      assert_eventually(
-        match?(
-          [%Tag{id: "t2", aliases: ["mcp"]}],
-          Graph.nodes_by_type(MemoryStore.get_graph(pid), :tag)
-        )
-      )
-    end
-  end
-
   describe "decay_nodes/2" do
     test "prunes low-utility nodes", %{tmp_dir: tmp_dir} do
       pid = start_store(tmp_dir)
@@ -1310,6 +1133,23 @@ defmodule Mnemosyne.MemoryStoreTest do
       pid = start_store(tmp_dir)
 
       :ok = MemoryStore.decay_nodes(pid)
+      assert %Graph{} = MemoryStore.get_graph(pid)
+    end
+
+    test "reports a concurrent request as busy without crashing", %{tmp_dir: tmp_dir} do
+      pid = start_store(tmp_dir)
+      request = {:maintenance, :decay_nodes, []}
+
+      :sys.suspend(pid)
+      first = :gen_server.send_request(pid, request)
+      second = :gen_server.send_request(pid, request)
+      :sys.resume(pid)
+
+      assert {:reply, :ok} = :gen_server.receive_response(first, 1_000)
+
+      assert {:reply, {:error, %Mnemosyne.Errors.Invalid.AccessError{reason: :maintenance_busy}}} =
+               :gen_server.receive_response(second, 1_000)
+
       assert %Graph{} = MemoryStore.get_graph(pid)
     end
 

@@ -373,6 +373,30 @@ defmodule Mnemosyne.GraphBackends.Persistence.DETSTest do
       assert state.ingestions == original_ingestions
     end
 
+    test "raw additions without timestamps keep their age across reopen and replay", %{
+      tmp_dir: tmp_dir
+    } do
+      persistence = {PersistenceDETS, [path: Path.join(tmp_dir, "raw.dets")]}
+
+      cs = %Changeset{
+        additions: [semantic_node("f")],
+        metadata: %{"f" => NodeMetadata.new(access_count: 7)}
+      }
+
+      {:ok, state} = InMemory.init(persistence: persistence)
+      {:ok, state} = InMemory.apply_changeset(cs, state)
+      created = state.graph.nodes["f"].created_at
+      assert %DateTime{} = created
+      :ok = :dets.close(state.persistence |> elem(1) |> Map.fetch!(:ref))
+
+      {:ok, state} = InMemory.init(persistence: persistence)
+      assert state.graph.nodes["f"].created_at == created
+      assert state.metadata["f"].access_count == 7
+      {:ok, state} = InMemory.apply_changeset(cs, state)
+      assert state.graph.nodes["f"].created_at == created
+      :dets.close(state.persistence |> elem(1) |> Map.fetch!(:ref))
+    end
+
     test "survives re-init with DETS persistence", %{tmp_dir: tmp_dir} do
       path = Path.join(tmp_dir, "integration.dets")
       persistence = {PersistenceDETS, [path: path]}

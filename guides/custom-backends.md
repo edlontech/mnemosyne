@@ -19,7 +19,7 @@ Backend state is initialized once and threaded through callbacks:
 
 A changeset contains `additions`, typed `links` shaped as `{source_id, target_id, edge_type}`, and node `metadata`. Deletion removes the requested graph nodes and their dangling links, but must not remove ingestion records.
 
-`Mnemosyne.Graph.Node.Tag` has an `aliases` field (labels of tags merged into it by tag consolidation). A backend must store it and return it with the Tag, or merged labels stop resolving after a reload. Records written before the field existed should come back with `aliases: []`, as the built-in DETS persistence does on load.
+`Mnemosyne.Graph.Node.Tag` has an `aliases` field. A backend must store and return it with the Tag so exact alias matches still work after a reload. Records written before the field existed should come back with `aliases: []`, as the built-in DETS persistence does on load.
 
 The query callbacks are:
 
@@ -56,7 +56,7 @@ The query callbacks are:
 
 ## Optional Query Callbacks
 
-Database backends should implement these two callbacks so the cost of tag deduplication and recall does not grow with the repo:
+Database backends can implement these callbacks to avoid full scans during tag lookup and recall:
 
 ```elixir
 @callback get_tags_by_labels([String.t()], state()) ::
@@ -71,7 +71,7 @@ Database backends should implement these two callbacks so the cost of tag dedupl
 ) :: {:ok, [struct()], state()}
 ```
 
-`get_tags_by_labels/2` returns the stored Tags whose label or any alias equals one of the given labels. `Mnemosyne.Pipeline.TagDeduplicator` normalizes labels before saving, so an exact comparison is enough. Without it, every write loads every stored Tag.
+`get_tags_by_labels/2` returns the stored Tags whose label or any alias equals one of the given labels. `Mnemosyne.Pipeline.TagDeduplicator` normalizes labels before saving, so an exact comparison is enough. Without it, the store fallback for tag reuse loads every stored Tag.
 
 `get_nearest_nodes/5` returns the nodes among `ids` whose type is in `node_types`, keeping at most `limit` nodes nearest (cosine) to each vector, without duplicates. Without it, recall loads every node linked from the Tags and Intents it routes through.
 
@@ -114,17 +114,17 @@ Its callbacks and exact results are:
 
 The returned receipt is authoritative. This final check must remain correct when multiple Mnemosyne processes reach a shared backend concurrently; an application-side lookup is not sufficient.
 
-Ingestion records are permanent control records outside graph nodes. `delete_nodes/2`, decay, consolidation, and graph repair must not remove them. Consequently, retrying a source after its graph nodes were deleted returns the original receipt and does not recreate those nodes.
+Ingestion records are permanent control records outside graph nodes. `delete_nodes/2`, decay, and graph repair must not remove them. Consequently, retrying a source after its graph nodes were deleted returns the original receipt and does not recreate those nodes.
 
-## Incremental Maintenance
+## Atomic Tag Resolution and Metadata
 
-`Mnemosyne.MaintenanceBackend` is a separate, optional capability. Implement every callback before advertising support. `maintenance_execution/0` returns `:store` for local mutable state or `:caller` for an immutable connection context. The store authorizes access. Core evaluates bounded projections and calls models outside storage operations.
+The optional `c:Mnemosyne.GraphBackend.atomic_ingestion?/0` callback returns `true` when the backend owns exact tag resolution and metadata persistence in both `apply_changeset/2` and `commit_ingestion/3`. The Ecto and InMemory backends opt in.
 
-- Resolve exact scoped label and alias owners at commit. Rewrite links and metadata, then remove replaced additions from the receipt before storing it. `apply_changeset/2` must also persist metadata. Record pending generations with every material change, including deletes and changed prompt evidence, but not equal replays or access-only updates.
-- Claim work just before use. Scope candidate and prompt evidence by tenant, repo and audience before ranking or limiting. Check token, expiry, generation and observed revisions for both a merge and a negative decision. Commit the merge, current counters, edge transfer, invalidations and acknowledgement together. Return `{:error, :stale}` for conditional conflicts. Release only the owned generation on failure.
-- Implement the optional `GraphBackend.record_access/3` to increment counters atomically against concurrent merges. Without it, the store reads and rewrites metadata.
+The store normalizes and deduplicates new tags within the incoming changeset before calling an opted-in backend. As part of the write, the backend resolves each new tag using exact normalized label or alias matches within the same repository and audience. It rewrites links to the stored tag, combines the tag metadata, and persists the resulting changeset with its metadata. For `commit_ingestion/3`, it drops replaced addition IDs from the receipt before storing and returning it. The store does not follow `apply_changeset/2` with a separate metadata write.
 
-Legacy backends retain exact reuse in the store and legacy tag and semantic triggers. The new [batch APIs](graph-maintenance.md#run-one-batch) return `{:error, :unsupported_backend}`. **Intent similarity is deferred for every backend.** Implement this capability to process deferred intents; there is no automatic inline fallback.
+If the callback is absent or returns `false`, the store resolves exact tag matches before passing the changeset to the backend and writes metadata separately for `apply_changeset/2`. The compare-and-set contract for `commit_ingestion/3` still applies. Neither path merges Intent nodes or calls models during writes.
+
+The optional `c:Mnemosyne.GraphBackend.record_access/3` increments access counters atomically. Without it, the store reads and rewrites metadata.
 
 ## Payload Fingerprint
 

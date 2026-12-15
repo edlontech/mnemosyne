@@ -1,8 +1,8 @@
 defmodule Mnemosyne.TestLegacyBackend do
   @moduledoc """
-  `Mnemosyne.GraphBackends.InMemory` behind only the `Mnemosyne.GraphBackend`
-  callbacks, like a backend without incremental maintenance support. Calls go
-  through `InMemory`, so its Mimic stubs apply.
+  `Mnemosyne.GraphBackends.InMemory` behind only the required
+  `Mnemosyne.GraphBackend` callbacks, like a backend without the optional
+  ones. Calls go through `InMemory`, so its Mimic stubs apply.
   """
   @behaviour Mnemosyne.GraphBackend
 

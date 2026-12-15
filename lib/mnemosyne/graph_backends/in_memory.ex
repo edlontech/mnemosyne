@@ -3,35 +3,32 @@ defmodule Mnemosyne.GraphBackends.InMemory do
   In-memory graph backend wrapping `Mnemosyne.Graph`.
 
   Stores all nodes in a plain `Graph` struct and scores candidates
-  using cosine similarity and value functions. Maintenance claims live in the
-  backend state; only work generations and digests are saved in DETS. DETS
-  graph and work writes are not crash-atomic.
+  using cosine similarity and value functions. With persistence, each write
+  is saved before it reaches the in-memory graph. DETS writes are not
+  crash-atomic.
+
+  Ingestion is atomic: `apply_changeset/2` and `commit_ingestion/3` rewrite
+  each new tag to the stored tag owning its normalized label or alias in the
+  same audience, and save the changeset metadata themselves.
   """
 
   @behaviour Mnemosyne.GraphBackend
-  @behaviour Mnemosyne.MaintenanceBackend
 
   alias Mnemosyne.Errors.Framework.StorageError
   alias Mnemosyne.Errors.Invalid.AccessError
   alias Mnemosyne.Errors.Invalid.IngestionError
   alias Mnemosyne.Graph
   alias Mnemosyne.Graph.Node, as: NodeProtocol
+  alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.Graph.Similarity
-  alias Mnemosyne.GraphBackends.InMemory.Maintenance
-  alias Mnemosyne.GraphBackends.InMemory.Work
-  alias Mnemosyne.GraphBackends.Persistence.DETS
+  alias Mnemosyne.NodeMetadata
+  alias Mnemosyne.Pipeline.TagDeduplicator
+  alias Mnemosyne.Pipeline.TagKeys
 
-  defstruct work: %Work{},
-            leases: %{},
-            graph: Graph.new(),
-            persistence: nil,
-            metadata: %{},
-            ingestions: %{}
+  defstruct graph: Graph.new(), persistence: nil, metadata: %{}, ingestions: %{}
 
   @type t :: %__MODULE__{
           graph: Graph.t(),
-          work: Work.t(),
-          leases: map(),
           persistence: {module(), term()} | nil,
           metadata: %{String.t() => Mnemosyne.NodeMetadata.t()},
           ingestions: %{String.t() => Mnemosyne.GraphBackend.ingestion_record()}
@@ -45,12 +42,10 @@ defmodule Mnemosyne.GraphBackends.InMemory do
 
       {mod, persistence_opts} ->
         with {:ok, ps} <- mod.init(persistence_opts),
-             {:ok, graph, metadata, ingestions} <- mod.load(ps),
-             {:ok, work} <- Work.load(work_handle({mod, ps}), graph) do
+             {:ok, graph, metadata, ingestions} <- mod.load(ps) do
           {:ok,
            %__MODULE__{
              graph: graph,
-             work: work,
              persistence: {mod, ps},
              metadata: metadata,
              ingestions: ingestions
@@ -60,18 +55,21 @@ defmodule Mnemosyne.GraphBackends.InMemory do
   end
 
   @impl true
+  def atomic_ingestion?, do: true
+
+  @impl true
   def apply_changeset(changeset, state) do
     with :ok <- preserve_audiences(changeset.metadata, state.metadata),
          changeset = prepare_changeset(changeset, state),
          :ok <- maybe_persist(changeset, state.persistence),
          :ok <- maybe_persist_metadata(changeset.metadata, state.persistence) do
-      apply_graph(changeset, state)
+      {:ok, apply_graph(changeset, state)}
     end
   end
 
   # Graph and persistence must observe the same creation time, including on raw upserts.
   defp prepare_changeset(cs, state) do
-    cs = Maintenance.resolve(cs, state)
+    cs = resolve_tags(cs, state)
 
     additions =
       Enum.map(cs.additions, fn
@@ -86,63 +84,53 @@ defmodule Mnemosyne.GraphBackends.InMemory do
     %{cs | additions: additions}
   end
 
+  # In-place tag updates keep their IDs even if the graph holds duplicate owners.
+  # A label owner beats an alias owner, then `TagKeys.owner_rank/3` breaks ties.
+  defp resolve_tags(cs, state) do
+    incoming =
+      for %Tag{} = tag <- cs.additions, not Map.has_key?(state.graph.nodes, tag.id), do: tag
+
+    if incoming == [] do
+      cs
+    else
+      scoped_key = fn tag ->
+        {NodeMetadata.audience(cs.metadata, tag.id), TagKeys.normalize(tag.label)}
+      end
+
+      keys = MapSet.new(incoming, scoped_key)
+
+      owners =
+        for tag <- Graph.nodes_by_type(state.graph, :tag),
+            {kind, key} <- TagKeys.entries(tag.label, Map.get(tag, :aliases)),
+            key = {audience(state, tag.id), key},
+            key in keys,
+            do: {key, {kind != :label, owner_rank(state, tag)}, tag.id}
+
+      lookup = owners |> Enum.sort(:desc) |> Map.new(fn {key, _rank, id} -> {key, id} end)
+
+      rewrites =
+        for tag <- incoming, owner = lookup[scoped_key.(tag)], into: %{}, do: {tag.id, owner}
+
+      TagDeduplicator.rewrite(cs, rewrites, state.metadata)
+    end
+  end
+
+  defp owner_rank(state, tag) do
+    members =
+      tag
+      |> NodeProtocol.links(:membership)
+      |> Enum.count(
+        &(Map.has_key?(state.graph.nodes, &1) and audience(state, &1) == audience(state, tag.id))
+      )
+
+    TagKeys.owner_rank(members, tag.created_at, tag.id)
+  end
+
+  defp audience(state, id), do: NodeMetadata.audience(state.metadata, id)
+
   defp apply_graph(cs, state) do
     graph = Graph.apply_changeset(state.graph, cs)
-    updated = %{state | graph: graph, metadata: Map.merge(state.metadata, cs.metadata)}
-    endpoints = Enum.flat_map(cs.links, fn {a, b, _type} -> [a, b] end)
-    changed = Enum.map(cs.additions, & &1.id) ++ endpoints ++ Map.keys(cs.metadata)
-    refresh(state, updated, changed)
-  end
-
-  defp refresh(before, after_state, ids) do
-    after_state |> Maintenance.invalidate(before, ids) |> save_work()
-  end
-
-  defp work_handle({DETS, handle}), do: handle
-  defp work_handle(_persistence), do: nil
-
-  defp save_work(state) do
-    with :ok <- Work.save(state.work, work_handle(state.persistence)) do
-      {:ok, %{state | work: Work.saved(state.work)}}
-    end
-  end
-
-  @impl true
-  def maintenance_execution, do: :store
-
-  @impl true
-  def commit_merge(item, decision, state) do
-    with {:ok, acked} <- Maintenance.ack(item, state),
-         {:ok, cs} <- Maintenance.merge_changeset(item, decision, state),
-         :ok <- maybe_persist(cs, state.persistence),
-         :ok <- maybe_persist_metadata(cs.metadata, state.persistence),
-         :ok <- maybe_delete([decision.loser], state.persistence),
-         :ok <- maybe_delete_metadata([decision.loser], state.persistence) do
-      graph = state.graph |> Graph.apply_changeset(cs) |> Graph.delete_node(decision.loser)
-      metadata = state.metadata |> Map.merge(cs.metadata) |> Map.delete(decision.loser)
-      ids = [decision.survivor, decision.loser | Enum.map(cs.links, &elem(&1, 1))]
-      refresh(state, %{acked | graph: graph, metadata: metadata}, ids)
-    end
-  end
-
-  @impl true
-  defdelegate candidates(item, opts, state), to: Maintenance
-
-  @impl true
-  defdelegate claim_work(op, limit, state), to: Maintenance
-
-  @impl true
-  defdelegate release_work(item, state), to: Maintenance
-
-  @impl true
-  defdelegate work_available?(op, state), to: Maintenance
-
-  @impl true
-  def pending(state), do: {:ok, Work.counts(state.work), state}
-
-  @impl true
-  def complete_work(item, state) do
-    with {:ok, state} <- Maintenance.ack(item, state), do: save_work(state)
+    %{state | graph: graph, metadata: Map.merge(state.metadata, cs.metadata)}
   end
 
   @impl true
@@ -173,11 +161,13 @@ defmodule Mnemosyne.GraphBackends.InMemory do
       receipt = %{record.receipt | node_ids: record.receipt.node_ids -- removed}
       record = %{record | receipt: receipt}
 
-      with :ok <- maybe_persist_ingestion(record, changeset, state.persistence),
-           {:ok, state} <- apply_graph(changeset, state) do
-        {:ok, :inserted, receipt,
-         %{state | ingestions: Map.put(state.ingestions, record.source_id, record)}}
-      else
+      case maybe_persist_ingestion(record, changeset, state.persistence) do
+        :ok ->
+          state = apply_graph(changeset, state)
+
+          {:ok, :inserted, receipt,
+           %{state | ingestions: Map.put(state.ingestions, record.source_id, record)}}
+
         {:error, reason} ->
           {:error, StorageError.exception(operation: :commit_ingestion, reason: reason)}
       end
@@ -197,17 +187,8 @@ defmodule Mnemosyne.GraphBackends.InMemory do
 
   @impl true
   def delete_nodes(node_ids, state) do
-    updated_graph = Enum.reduce(node_ids, state.graph, &Graph.delete_node(&2, &1))
-
-    neighbors =
-      for id <- node_ids,
-          node = state.graph.nodes[id],
-          {_type, ids} <- node.links,
-          neighbor <- ids,
-          do: neighbor
-
     with :ok <- maybe_delete(node_ids, state.persistence) do
-      refresh(state, %{state | graph: updated_graph}, node_ids ++ neighbors)
+      {:ok, %{state | graph: Enum.reduce(node_ids, state.graph, &Graph.delete_node(&2, &1))}}
     end
   end
 
@@ -284,7 +265,7 @@ defmodule Mnemosyne.GraphBackends.InMemory do
   def update_metadata(entries, state) do
     with :ok <- preserve_audiences(entries, state.metadata),
          :ok <- maybe_persist_metadata(entries, state.persistence) do
-      refresh(state, %{state | metadata: Map.merge(state.metadata, entries)}, Map.keys(entries))
+      {:ok, %{state | metadata: Map.merge(state.metadata, entries)}}
     end
   end
 
@@ -310,10 +291,8 @@ defmodule Mnemosyne.GraphBackends.InMemory do
 
   @impl true
   def delete_metadata(node_ids, state) do
-    updated = Map.drop(state.metadata, node_ids)
-
     with :ok <- maybe_delete_metadata(node_ids, state.persistence) do
-      refresh(state, %{state | metadata: updated}, node_ids)
+      {:ok, %{state | metadata: Map.drop(state.metadata, node_ids)}}
     end
   end
 

@@ -27,20 +27,21 @@ defmodule Mnemosyne.GraphBackend do
   - `record_access/3` (optional) - Atomically add one access at the given time
     to the stored metadata of the given IDs, skipping IDs without metadata.
     Without it, recall reads the metadata and writes back whole records.
+  - `atomic_ingestion?/0` (optional) - Return `true` when the backend owns
+    exact tag reuse and metadata writes, as described below.
 
   ## Write ownership
 
-  Writes never merge intents or call models; intent similarity waits for
-  `Mnemosyne.Maintenance`. Backends that also implement
-  `Mnemosyne.MaintenanceBackend` own exact tag reuse: `apply_changeset/2` and
-  `commit_ingestion/3` receive changesets already normalized by
-  `Mnemosyne.Pipeline.TagDeduplicator.batch/1`, rewrite each new tag to the
-  stored tag owning its normalized label or alias in the same audience, and
-  persist the changeset metadata themselves; the store does not call
-  `update_metadata/2` afterwards. `commit_ingestion/3` returns the final receipt
-  without replaced IDs. Other backends receive changesets the store already
-  resolved, and their stored metadata is written again with `update_metadata/2`
-  after `apply_changeset/2`.
+  Writes never merge intents or call models. Backends whose
+  `atomic_ingestion?/0` returns `true` own exact tag reuse atomically:
+  `apply_changeset/2` and `commit_ingestion/3` receive changesets already
+  normalized by `Mnemosyne.Pipeline.TagDeduplicator.batch/1`, rewrite each new
+  tag to the stored tag owning its normalized label or alias in the same
+  audience, and persist the changeset metadata themselves; the store does not
+  call `update_metadata/2` afterwards. `commit_ingestion/3` returns the final
+  receipt without replaced IDs. Other backends receive changesets the store
+  already resolved, and their stored metadata is written again with
+  `update_metadata/2` after `apply_changeset/2`.
 
   Read callbacks (`find_candidates`, `get_node`, `get_linked_nodes`, `get_ingestion`)
   return state
@@ -48,7 +49,7 @@ defmodule Mnemosyne.GraphBackend do
   discard the returned state in read-only contexts.
 
   Backends used with access control must persist `NodeMetadata.audience`, preserve
-  it during usage updates and consolidation, and reject changes to an assigned
+  it during usage updates, and reject changes to an assigned
   audience. An absent audience is public, equivalent to `:repo`. Protected reads
   enumerate built-in node types to create an authorized snapshot before scoring.
   """
@@ -128,5 +129,10 @@ defmodule Mnemosyne.GraphBackend do
   @callback record_access([String.t()], DateTime.t(), state()) ::
               {:ok, state()} | {:error, Mnemosyne.Errors.error()}
 
-  @optional_callbacks get_tags_by_labels: 2, get_nearest_nodes: 5, record_access: 3
+  @callback atomic_ingestion?() :: boolean()
+
+  @optional_callbacks get_tags_by_labels: 2,
+                      get_nearest_nodes: 5,
+                      record_access: 3,
+                      atomic_ingestion?: 0
 end
