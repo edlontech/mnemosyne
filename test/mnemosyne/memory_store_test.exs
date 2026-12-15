@@ -26,7 +26,6 @@ defmodule Mnemosyne.MemoryStoreTest do
   alias Mnemosyne.ModelCall.Context
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.Ingestion
-  alias Mnemosyne.Pipeline.IntentMerger
   alias Mnemosyne.Pipeline.Reasoning
   alias Mnemosyne.Pipeline.Reasoning.ReasonedMemory
   alias Mnemosyne.Pipeline.RecallResult
@@ -219,11 +218,6 @@ defmodule Mnemosyne.MemoryStoreTest do
 
       extraction_gate(test_pid)
 
-      stub(IntentMerger, :merge, fn changeset, opts ->
-        send(test_pid, {:write_intent_merge_opts, opts})
-        Mimic.call_original(IntentMerger, :merge, [changeset, opts])
-      end)
-
       override_config = %{
         build_config()
         | llm: %{model: "override-llm", opts: %{config_llm_opt: true}},
@@ -232,20 +226,6 @@ defmodule Mnemosyne.MemoryStoreTest do
             opts: %{config_embedding_opt: true}
           }
       }
-
-      handler_id = {__MODULE__, make_ref()}
-
-      :ok =
-        :telemetry.attach(
-          handler_id,
-          [:mnemosyne, :intent_merger, :merge, :start],
-          fn _event, _measurements, metadata, pid ->
-            send(pid, {:intent_merge_metadata, metadata})
-          end,
-          test_pid
-        )
-
-      on_exit(fn -> :telemetry.detach(handler_id) end)
 
       input = trajectory(source_id: "write-options")
 
@@ -300,10 +280,8 @@ defmodule Mnemosyne.MemoryStoreTest do
       assert_receive {^second_tag, {:ok, ^receipt}}
       assert Enum.sort(receipt.node_ids) == ["intent-new", "procedure-new"]
       refute_received {:extraction_started, "write-options", _, _}
-      refute_received {:write_intent_merge_opts, _}
       refute_received {:override_llm_used, _}
       refute_received {:override_embedding_used, _}
-      refute_received {:intent_merge_metadata, _}
 
       graph = MemoryStore.get_graph(pid)
       assert %Intent{description: "Existing intent"} = Graph.get_node(graph, "intent-existing")
@@ -710,13 +688,6 @@ defmodule Mnemosyne.MemoryStoreTest do
     test "keeps similar direct changeset intents without write-time merging", %{
       tmp_dir: tmp_dir
     } do
-      test_pid = self()
-
-      stub(IntentMerger, :merge, fn changeset, opts ->
-        send(test_pid, {:intent_merge_opts, opts})
-        {:ok, changeset}
-      end)
-
       pid = start_store(tmp_dir, repo_id: "write-repo", telemetry_labels: %{team: "memory"})
 
       changeset =
@@ -727,8 +698,6 @@ defmodule Mnemosyne.MemoryStoreTest do
       assert :ok = MemoryStore.apply_changeset(pid, changeset)
 
       assert_eventually(match?([_, _], Graph.nodes_by_type(MemoryStore.get_graph(pid), :intent)))
-
-      refute_received {:intent_merge_opts, _}
     end
 
     test "updates graph and persists to storage", %{tmp_dir: tmp_dir} do

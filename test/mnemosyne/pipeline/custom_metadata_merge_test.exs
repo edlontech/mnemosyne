@@ -5,7 +5,6 @@ defmodule Mnemosyne.Pipeline.CustomMetadataMergeTest do
   alias Mnemosyne.Config
   alias Mnemosyne.Embedding
   alias Mnemosyne.Graph.Changeset
-  alias Mnemosyne.Graph.Node.Intent
   alias Mnemosyne.Graph.Node.Semantic
   alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.GraphBackends.InMemory
@@ -13,7 +12,6 @@ defmodule Mnemosyne.Pipeline.CustomMetadataMergeTest do
   alias Mnemosyne.MockEmbedding
   alias Mnemosyne.MockLLM
   alias Mnemosyne.NodeMetadata
-  alias Mnemosyne.Pipeline.IntentMerger
   alias Mnemosyne.Pipeline.SemanticConsolidator
   alias Mnemosyne.Pipeline.TagDeduplicator
 
@@ -91,141 +89,6 @@ defmodule Mnemosyne.Pipeline.CustomMetadataMergeTest do
              survivor: true,
              removed: true
            }
-  end
-
-  test "intent identity merges preserve stored and batch custom maps even without rewards" do
-    existing = %Intent{id: "stored", description: "Diagnose timeouts", embedding: [1.0, 0.0]}
-    first = %{existing | id: "new-1"}
-    second = %{existing | id: "new-2"}
-    survivor_meta = NodeMetadata.new(custom: %{shared: "survivor", stored: true}, access_count: 7)
-
-    {:ok, backend} = InMemory.init([])
-
-    {:ok, backend} =
-      InMemory.apply_changeset(Changeset.add_node(Changeset.new(), existing), backend)
-
-    {:ok, backend} = InMemory.update_metadata(%{existing.id => survivor_meta}, backend)
-
-    changeset = %Changeset{
-      additions: [first, second],
-      metadata: %{
-        first.id => NodeMetadata.new(custom: %{shared: "first", first: true}),
-        second.id => NodeMetadata.new(custom: %{shared: "second", second: true})
-      }
-    }
-
-    opts = [
-      backend: {InMemory, backend},
-      config: %Config{
-        llm: %{model: "mock:test", opts: %{}},
-        embedding: %{model: "mock:embed", opts: %{}},
-        intent_merge_threshold: 0.8,
-        intent_identity_threshold: 0.95
-      }
-    ]
-
-    assert {:ok, merged} = IntentMerger.merge(changeset, opts)
-    assert merged.additions == []
-    assert Map.keys(merged.metadata) == ["stored"]
-
-    assert merged.metadata["stored"].custom == %{
-             shared: "survivor",
-             stored: true,
-             first: true,
-             second: true
-           }
-
-    assert merged.metadata["stored"].access_count == 7
-    assert merged.metadata["stored"].reward_count == 0
-
-    assert {:ok, batch} =
-             IntentMerger.merge(changeset, Keyword.put(opts, :backend, {InMemory, %InMemory{}}))
-
-    assert [%Intent{id: "new-1"}] = batch.additions
-    assert batch.metadata["new-1"].custom == %{shared: "first", first: true, second: true}
-    refute Map.has_key?(batch.metadata, "new-2")
-  end
-
-  test "intent synthesis and its failure fallback preserve custom metadata" do
-    existing = %Intent{id: "stored", description: "Diagnose timeouts", embedding: [1.0, 0.0]}
-
-    incoming = %{
-      existing
-      | id: "incoming",
-        description: "Investigate timeouts",
-        embedding: [0.9, 0.436]
-    }
-
-    stored =
-      NodeMetadata.new(
-        custom: %{shared: "caller-only-marker", stored: true},
-        cumulative_reward: 2.0,
-        reward_count: 2
-      )
-
-    source =
-      NodeMetadata.new(
-        custom: %{shared: "incoming", incoming: true},
-        cumulative_reward: 0.5,
-        reward_count: 1
-      )
-
-    {:ok, backend} = InMemory.init([])
-    {:ok, backend} = InMemory.update_metadata(%{existing.id => stored}, backend)
-
-    stub(InMemory, :get_nodes_by_type, fn [:intent], state ->
-      {:ok, [existing], state}
-    end)
-
-    for outcome <- [:success, :failure] do
-      expect(MockLLM, :chat_structured, fn messages, _schema, _opts ->
-        refute inspect(messages) =~ "caller-only-marker"
-
-        if outcome == :success do
-          {:ok,
-           %LLM.Response{
-             content: %{merged_intent: "Merged intent"},
-             model: "mock:test",
-             usage: %{}
-           }}
-        else
-          {:error, :unavailable}
-        end
-      end)
-
-      if outcome == :success do
-        expect(MockEmbedding, :embed_batch, fn ["Merged intent"], _opts ->
-          {:ok, %Embedding.Response{vectors: [[1.0, 0.0]], model: "mock:embed", usage: %{}}}
-        end)
-      end
-
-      changeset = %Changeset{additions: [incoming], metadata: %{incoming.id => source}}
-
-      config = %Config{
-        llm: %{model: "mock:test", opts: %{}},
-        embedding: %{model: "mock:embed", opts: %{}},
-        intent_merge_threshold: 0.8,
-        intent_identity_threshold: 0.95
-      }
-
-      assert {:ok, merged} =
-               IntentMerger.merge(changeset,
-                 backend: {InMemory, backend},
-                 config: config,
-                 llm: MockLLM,
-                 embedding: MockEmbedding
-               )
-
-      assert merged.metadata[existing.id].custom == %{
-               shared: "caller-only-marker",
-               stored: true,
-               incoming: true
-             }
-
-      assert merged.metadata[existing.id].cumulative_reward == 2.5
-      assert merged.metadata[existing.id].reward_count == 3
-      refute Map.has_key?(merged.metadata, incoming.id)
-    end
   end
 
   test "tag deduplication combines batch and stored custom maps with survivor keys winning" do

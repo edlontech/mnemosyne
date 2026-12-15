@@ -45,7 +45,6 @@ defmodule Mnemosyne.TelemetryTest do
         [:mnemosyne, :decay, :prune],
         [:mnemosyne, :consolidator, :consolidate],
         [:mnemosyne, :tag_consolidator, :consolidate],
-        [:mnemosyne, :intent_merger, :merge],
         [:mnemosyne, :episodic_validation, :validate],
         [:mnemosyne, :graph_repair, :repair],
         [:mnemosyne, :ingestion, :ingest],
