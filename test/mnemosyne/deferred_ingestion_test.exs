@@ -4,14 +4,11 @@ defmodule Mnemosyne.DeferredIngestionTest do
   use Mimic
 
   alias Mnemosyne.Config
-  alias Mnemosyne.Embedding
   alias Mnemosyne.Graph.Changeset
   alias Mnemosyne.Graph.Node.Intent
   alias Mnemosyne.Graph.Node.Semantic
   alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.GraphBackends.InMemory
-  alias Mnemosyne.LLM
-  alias Mnemosyne.Maintenance
   alias Mnemosyne.MockEmbedding
   alias Mnemosyne.MockLLM
   alias Mnemosyne.NodeMetadata
@@ -72,7 +69,6 @@ defmodule Mnemosyne.DeferredIngestionTest do
   end
 
   test "no_inline_intent_model_or_scan for ingestion, batch duplicates and direct changesets" do
-    stub_intent_merge()
     {:ok, _} = Mnemosyne.open_repo("repo", @opts ++ [backend: {InMemory, []}])
 
     :ok = Mnemosyne.apply_changeset("repo", intents([{"existing", [1.0, 0.0]}]), @opts)
@@ -90,14 +86,6 @@ defmodule Mnemosyne.DeferredIngestionTest do
     refute_received {:scan, _}
     refute_received {:model_call, _}
     refute_received {:metadata_write, _}
-
-    assert {:ok, %{intents: 4}} = Maintenance.pending("repo", @opts)
-    assert {:ok, %{merged: merged}} = Maintenance.consolidate_intents("repo", @opts)
-    assert merged > 0
-
-    calls = model_calls()
-    assert Enum.any?(calls, &(&1.step == :merge_intent))
-    assert Enum.all?(calls, &(&1.operation == :consolidate_intents and &1.source_id == nil))
   end
 
   test "protected_commit_does_not_build_view and resolves exact owners inside the backend" do
@@ -239,14 +227,6 @@ defmodule Mnemosyne.DeferredIngestionTest do
     assert_receive {:record_access, ["fact"], %DateTime{}}
   end
 
-  defp model_calls do
-    receive do
-      {:model_call, metadata} -> [metadata | model_calls()]
-    after
-      0 -> []
-    end
-  end
-
   defp intents(entries) do
     Enum.reduce(entries, Changeset.new(), fn {id, embedding}, cs ->
       cs
@@ -267,14 +247,4 @@ defmodule Mnemosyne.DeferredIngestionTest do
   defp auth(groups \\ []), do: %{principal: "alice", repos: ["repo"], groups: groups}
 
   defp merge_vector, do: [0.88, :math.sqrt(1.0 - 0.88 * 0.88)]
-
-  defp stub_intent_merge do
-    stub(MockLLM, :chat_structured, fn _messages, _schema, _opts ->
-      {:ok, %LLM.Response{content: %{merged_intent: "Handle errors"}, model: "m", usage: %{}}}
-    end)
-
-    stub(MockEmbedding, :embed_batch, fn ["Handle errors"], _opts ->
-      {:ok, %Embedding.Response{vectors: [[1.0, 0.0]], model: "e", usage: %{}}}
-    end)
-  end
 end

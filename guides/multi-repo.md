@@ -56,7 +56,7 @@ All other operations also take a repo ID first:
 {:ok, memories} = Mnemosyne.recall("project-alpha", "How does caching work?")
 graph = Mnemosyne.get_graph("project-alpha")
 :ok = Mnemosyne.delete_nodes("project-alpha", ["node-1"])
-:ok = Mnemosyne.decay_nodes("project-alpha")
+{:ok, summary} = Mnemosyne.decay_nodes("project-alpha")
 ```
 
 Deleting or decaying nodes in a repo leaves its ingestion records intact.
@@ -85,7 +85,7 @@ Mnemosyne does not price, aggregate, persist costs, invoice, budget, or provide 
 
 ## Configuration Boundaries
 
-Supervisor configuration supplies shared defaults. A repo can override config and adapters when opened. A complete ingestion can replace its config and adapters and pass pipeline-wide `llm_opts`; ordinary trajectory embeddings use config options, while per-call `embedding_opts` currently applies only to write-time intent merging. These execution choices do not affect payload identity. Recall uses the repository config and adapters.
+Supervisor configuration supplies shared defaults. A repo can override config and adapters when opened. A complete ingestion can replace its config and adapters and pass pipeline-wide `llm_opts`; trajectory embeddings use the ingestion config's options. These execution choices do not affect payload identity. Recall uses the repository config and adapters.
 
 Backend configuration is always per repo because each repo owns separate backend state.
 

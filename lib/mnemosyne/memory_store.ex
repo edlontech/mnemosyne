@@ -5,26 +5,21 @@ defmodule Mnemosyne.MemoryStore do
   Uses a two-lane queue for concurrent operations:
   - **Write lane**: serialized queue for changesets, ingestion commits, and deletions.
     Only one write runs at a time; others enqueue.
-  - **Maintenance lane**: single slot for consolidation (semantic or tag), decay,
-    validation and repair operations. A trigger that finds the slot occupied or
-    promised to a pass waiting behind a write, or a protected repo with an
-    active write or ingestion, gets an `AccessError` with reason
-    `:maintenance_busy`; nothing is silently dropped.
+  - **Maintenance lane**: single slot for decay, validation and repair
+    operations. A trigger that finds the slot occupied or promised to a pass
+    waiting behind a write, or a protected repo with an active write or
+    ingestion, gets an `AccessError` with reason `:maintenance_busy`; nothing
+    is silently dropped.
   - **Recall lane**: multiple concurrent retrieval+reasoning tasks (unchanged).
 
-  Changeset and node-deletion tasks return deltas. Commits, forgets and legacy
-  maintenance can return whole backend states, so they hold the write lane
-  until adoption. Recall access updates and individual incremental maintenance
-  callbacks use the same lane. Incremental model decisions never hold it.
+  Changeset and node-deletion tasks return deltas. Commits, forgets and
+  maintenance return whole backend states, so they hold the write lane until
+  adoption. Recall access updates use the same lane.
 
-  On backends implementing `Mnemosyne.MaintenanceBackend`, tag and semantic
-  consolidation triggers run one bounded `Mnemosyne.Maintenance` batch in the
-  maintenance slot without holding the write lane. Its completion event reports
-  that batch and adds `remaining?` to the event metadata.
-
-  Writes never call models. Intent similarity waits for maintenance. Backends
-  implementing `Mnemosyne.MaintenanceBackend` resolve stored tag owners inside
-  their commit; for other backends the store reuses exact tags before writing.
+  Writes never call models or merge intents. Backends whose
+  `c:Mnemosyne.GraphBackend.atomic_ingestion?/0` returns true resolve stored
+  tag owners inside their commit; for other backends the store reuses exact
+  tags before writing.
   """
   use GenServer
 
@@ -39,9 +34,6 @@ defmodule Mnemosyne.MemoryStore do
   alias Mnemosyne.Graph
   alias Mnemosyne.Graph.Node
   alias Mnemosyne.IngestionReceipt
-  alias Mnemosyne.Maintenance
-  alias Mnemosyne.Maintenance.Runner
-  alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.ModelCall.Context
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Notifier
@@ -54,8 +46,6 @@ defmodule Mnemosyne.MemoryStore do
   alias Mnemosyne.Pipeline.RecallResult
   alias Mnemosyne.Pipeline.Retrieval
   alias Mnemosyne.Pipeline.Retrieval.TouchedNode
-  alias Mnemosyne.Pipeline.SemanticConsolidator
-  alias Mnemosyne.Pipeline.TagConsolidator
   alias Mnemosyne.Pipeline.TagDeduplicator
   alias Mnemosyne.Telemetry
 
@@ -132,22 +122,10 @@ defmodule Mnemosyne.MemoryStore do
     GenServer.call(server, {:forget, source_id, opts}, :infinity)
   end
 
-  @doc "Consolidates near-duplicate semantic nodes."
-  @spec consolidate_semantics(GenServer.server(), keyword()) :: :ok | {:error, term()}
-  def consolidate_semantics(server, opts \\ []) do
-    GenServer.call(server, {:maintenance, :consolidate_semantics, opts})
-  end
-
-  @doc "Merges tags that name the same entity."
-  @spec consolidate_tags(GenServer.server(), keyword()) :: :ok | {:error, term()}
-  def consolidate_tags(server, opts \\ []) do
-    GenServer.call(server, {:maintenance, :consolidate_tags, opts})
-  end
-
   @doc "Prunes low-utility nodes via decay scoring."
-  @spec decay_nodes(GenServer.server(), keyword()) :: :ok | {:error, AccessError.t()}
+  @spec decay_nodes(GenServer.server(), keyword()) :: {:ok, Decay.summary()} | {:error, term()}
   def decay_nodes(server, opts \\ []) do
-    GenServer.call(server, {:maintenance, :decay_nodes, opts})
+    GenServer.call(server, {:maintenance, :decay_nodes, opts}, :infinity)
   end
 
   @doc "Validates episodic grounding and penalizes weakly grounded nodes."
@@ -236,12 +214,9 @@ defmodule Mnemosyne.MemoryStore do
         pending_ingestions: %{},
         ingestion_tasks: %{},
         pending_recalls: %{},
-        batch_tasks: %{},
-        batch_key: make_ref(),
         write_queue: :queue.new(),
         write_active: nil,
-        maintenance_active: nil,
-        trigger_active: nil
+        maintenance_active: nil
       }
 
       {:ok, state}
@@ -266,13 +241,7 @@ defmodule Mnemosyne.MemoryStore do
     {:noreply, enqueue_or_dispatch_write({:delete_nodes, node_ids, nil}, state)}
   end
 
-  @maintenance_operations [
-    :consolidate_semantics,
-    :consolidate_tags,
-    :decay_nodes,
-    :validate_episodic,
-    :repair_graph
-  ]
+  @maintenance_operations [:decay_nodes, :validate_episodic, :repair_graph]
 
   @impl true
   def handle_cast({operation, opts}, state) when operation in @maintenance_operations do
@@ -283,57 +252,16 @@ defmodule Mnemosyne.MemoryStore do
   end
 
   @impl true
-  def handle_call({:maintenance, operation, opts}, _from, state)
+  def handle_call({:maintenance, operation, opts}, from, state)
       when operation in @maintenance_operations do
-    case admit_maintenance(operation, opts, state) do
+    waiter = if operation == :decay_nodes, do: from
+
+    case admit_maintenance(operation, opts, state, waiter) do
+      {:ok, state} when not is_nil(waiter) -> {:noreply, state}
       {:ok, state} -> {:reply, :ok, state}
       {:error, _} = error -> {:reply, error, state}
     end
   end
-
-  def handle_call({:maintenance_batch, op, opts}, from, state)
-      when op in [:tags, :intents, :semantics, :pending] do
-    {module, _} = state.backend
-
-    with {:ok, batch_opts} <- Maintenance.options(op, opts),
-         :ok <-
-           AccessControl.member(
-             state.access_control,
-             Keyword.get(opts, :authorization),
-             state.repo_id
-           ) do
-      case MaintenanceBackend.execution(module) do
-        :caller ->
-          execute = batch_execution(op, batch_opts, caller_dispatch(state.backend), state)
-          {:reply, {:caller, execute}, state}
-
-        :store when op == :pending ->
-          {:noreply, enqueue_or_dispatch_write({:batch_callback, :pending, [], from}, state)}
-
-        :store ->
-          dispatch = store_dispatch(self(), state.batch_key)
-          execute = batch_execution(op, batch_opts, dispatch, state)
-          task = Task.Supervisor.async_nolink(state.task_supervisor, execute)
-          {:noreply, put_in(state.batch_tasks[task.ref], from)}
-
-        :unsupported ->
-          {:reply, {:error, :unsupported_backend}, state}
-      end
-    else
-      {:error, _} = error -> {:reply, error, state}
-    end
-  end
-
-  def handle_call({:maintenance_batch, _, _}, _from, state),
-    do: {:reply, {:error, :invalid_options}, state}
-
-  def handle_call({:batch_callback, key, name, args}, from, %{batch_key: key} = state)
-      when is_list(args) do
-    {:noreply, enqueue_or_dispatch_write({:batch_callback, name, args, from}, state)}
-  end
-
-  def handle_call({:batch_callback, _, _, _}, _from, state),
-    do: {:reply, {:error, :unauthorized_callback}, state}
 
   def handle_call({:delete_nodes, _ids}, _from, %{access_control: control} = state)
       when not is_nil(control) do
@@ -425,12 +353,6 @@ defmodule Mnemosyne.MemoryStore do
       match?({^ref, _}, state.maintenance_active) ->
         handle_maintenance_complete(ref, result, state)
 
-      match?({^ref, _}, state.trigger_active) ->
-        finish_trigger(ref, result, state)
-
-      Map.has_key?(state.batch_tasks, ref) ->
-        finish_batch(ref, result, state)
-
       Map.has_key?(state.ingestion_tasks, ref) ->
         handle_ingestion_complete(ref, result, state)
 
@@ -445,20 +367,12 @@ defmodule Mnemosyne.MemoryStore do
 
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
-    crashed = {:error, PipelineError.exception(reason: {:task_crashed, reason})}
-
     cond do
       match?({^ref, _}, state.write_active) ->
         handle_write_crash(ref, reason, state)
 
       match?({^ref, _}, state.maintenance_active) ->
         handle_maintenance_crash(ref, reason, state)
-
-      match?({^ref, _}, state.trigger_active) ->
-        finish_trigger(ref, crashed, state)
-
-      Map.has_key?(state.batch_tasks, ref) ->
-        finish_batch(ref, crashed, state)
 
       Map.has_key?(state.ingestion_tasks, ref) ->
         handle_ingestion_crash(ref, reason, state)
@@ -685,17 +599,11 @@ defmodule Mnemosyne.MemoryStore do
     dispatch_write(%{state | backend: update_access_metadata(ids, state.backend)})
   end
 
-  defp start_write({:legacy_maintenance, operation, opts}, state) do
-    active = spawn_maintenance_task({operation, opts, nil}, state)
+  defp start_write({:maintenance, operation, opts, from}, state) do
+    active = spawn_maintenance_task({operation, opts, from}, state)
     state = %{state | maintenance_active: active}
     emit_queue_telemetry(state, :maintenance_start)
     state
-  end
-
-  defp start_write({:batch_callback, name, args, from}, state) do
-    {reply, backend} = batch_callback(state.backend, name, args)
-    GenServer.reply(from, reply)
-    dispatch_write(%{state | backend: backend})
   end
 
   defp start_write(operation, state) do
@@ -767,7 +675,7 @@ defmodule Mnemosyne.MemoryStore do
   defp deduplicate_tags(changeset, {module, _} = backend, opts) do
     lookup_backend =
       cond do
-        capable?(module) -> {:ok, nil}
+        atomic_ingestion?(module) -> {:ok, nil}
         Keyword.get(opts, :access_control) -> View.scope(backend, Keyword.fetch!(opts, :audience))
         true -> {:ok, backend}
       end
@@ -777,7 +685,8 @@ defmodule Mnemosyne.MemoryStore do
     end
   end
 
-  defp capable?(module), do: MaintenanceBackend.execution(module) != :unsupported
+  defp atomic_ingestion?(module),
+    do: function_exported?(module, :atomic_ingestion?, 0) and module.atomic_ingestion?()
 
   defp handle_write_complete(ref, result, state) do
     Process.demonitor(ref, [:flush])
@@ -959,169 +868,27 @@ defmodule Mnemosyne.MemoryStore do
 
   # -- Private: Maintenance Lane --
 
-  defp finish_batch(ref, reply, state) do
-    Process.demonitor(ref, [:flush])
-    {from, tasks} = Map.pop!(state.batch_tasks, ref)
-    GenServer.reply(from, reply)
-    {:noreply, %{state | batch_tasks: tasks}}
-  end
-
-  # Caller-owned backends persist changes themselves; the connection context is immutable.
-  defp caller_dispatch(backend) do
-    fn name, args -> elem(batch_callback(backend, name, args), 0) end
-  end
-
-  defp store_dispatch(store, key) do
-    fn name, args -> GenServer.call(store, {:batch_callback, key, name, args}, :infinity) end
-  end
-
-  defp batch_execution(:pending, _opts, dispatch, _state), do: fn -> dispatch.(:pending, []) end
-
-  defp batch_execution(op, opts, dispatch, state) do
-    trusted = [
-      config: state.config,
-      llm: state.llm,
-      embedding: state.embedding,
-      model_context: model_context(state, consolidation(op))
-    ]
-
-    fn -> Runner.run(op, opts ++ trusted, dispatch) end
-  end
-
-  defp consolidation(:tags), do: :consolidate_tags
-  defp consolidation(:intents), do: :consolidate_intents
-  defp consolidation(:semantics), do: :consolidate_semantics
-
-  @batch_callbacks MaintenanceBackend.behaviour_info(:callbacks) -- [maintenance_execution: 0]
-
-  defp batch_callback({module, bs} = backend, name, args) do
-    if {name, length(args) + 1} in @batch_callbacks do
-      case apply(module, name, args ++ [bs]) do
-        {:ok, value, updated} -> {{:ok, value}, {module, updated}}
-        {:ok, updated} -> {:ok, {module, updated}}
-        {:error, _} = error -> {error, backend}
-      end
-    else
-      {{:error, :invalid_callback}, backend}
-    end
-  end
-
-  @trigger_batches %{
-    consolidate_tags: {:tags, [], [:tag_consolidator, :consolidate]},
-    consolidate_semantics: {:semantics, [:threshold], [:consolidator, :consolidate]}
-  }
-
-  defp admit_maintenance(operation, opts, state) do
+  defp admit_maintenance(operation, opts, state, from \\ nil) do
     with :ok <-
            AccessControl.member(
              state.access_control,
              Keyword.get(opts, :authorization),
              state.repo_id
            ) do
-      {module, _} = state.backend
-
-      cond do
-        maintenance_busy?(state) ->
-          {:error, AccessError.exception(reason: :maintenance_busy)}
-
-        Map.has_key?(@trigger_batches, operation) and capable?(module) ->
-          start_trigger(operation, opts, state)
-
-        true ->
-          {:ok, enqueue_or_dispatch_write({:legacy_maintenance, operation, opts}, state)}
-      end
+      if maintenance_busy?(state),
+        do: {:error, AccessError.exception(reason: :maintenance_busy)},
+        else: {:ok, enqueue_or_dispatch_write({:maintenance, operation, opts, from}, state)}
     end
   end
 
-  # A legacy pass waiting behind a write already owns the slot.
+  # A pass waiting behind a write already owns the slot.
   defp maintenance_busy?(state) do
     protected_write? =
       state.access_control != nil and
         (state.write_active != nil or map_size(state.pending_ingestions) > 0)
 
-    state.maintenance_active != nil or state.trigger_active != nil or protected_write? or
-      :queue.any(&match?({:legacy_maintenance, _, _}, &1), state.write_queue)
-  end
-
-  # The batch reaches the backend through the write lane, so it must not hold that lane.
-  defp start_trigger(operation, opts, state) do
-    {op, accepted, span} = Map.fetch!(@trigger_batches, operation)
-    {module, _} = state.backend
-
-    with {:ok, batch_opts} <- Maintenance.options(op, Keyword.take(opts, accepted)) do
-      dispatch =
-        if MaintenanceBackend.execution(module) == :caller,
-          do: caller_dispatch(state.backend),
-          else: store_dispatch(self(), state.batch_key)
-
-      execute = batch_execution(op, batch_opts, dispatch, state)
-      metadata = %{repo_id: state.repo_id}
-
-      task =
-        Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-          Telemetry.span(span, metadata, fn -> trigger_measurements(execute.()) end)
-        end)
-
-      state = %{state | trigger_active: {task.ref, operation}}
-      emit_queue_telemetry(state, :maintenance_start)
-      {:ok, state}
-    end
-  end
-
-  defp trigger_measurements({:ok, {result, deleted_ids}} = reply),
-    do: {reply, %{checked: result.checked, deleted: length(deleted_ids)}}
-
-  defp trigger_measurements(error), do: {error, %{}}
-
-  defp finish_trigger(ref, reply, state) do
-    Process.demonitor(ref, [:flush])
-    {_ref, operation} = state.trigger_active
-
-    case reply do
-      {:ok, {result, deleted_ids}} ->
-        stats = %{
-          checked: result.checked,
-          deleted: length(deleted_ids),
-          merged: result.merged,
-          deleted_ids: deleted_ids,
-          remaining?: result.remaining?
-        }
-
-        notify_maintenance(operation, stats, state)
-
-      {:error, reason} ->
-        Logger.error("#{operation} batch failed: #{inspect(reason)}")
-    end
-
-    state = %{state | trigger_active: nil}
-    emit_queue_telemetry(state, :maintenance_complete)
-    {:noreply, state}
-  end
-
-  defp spawn_maintenance_task({:consolidate_semantics, opts, from}, state) do
-    span = [:consolidator, :consolidate]
-
-    spawn_consolidation(
-      :consolidate_semantics,
-      span,
-      &SemanticConsolidator.consolidate/1,
-      opts,
-      from,
-      state
-    )
-  end
-
-  defp spawn_maintenance_task({:consolidate_tags, opts, from}, state) do
-    span = [:tag_consolidator, :consolidate]
-
-    spawn_consolidation(
-      :consolidate_tags,
-      span,
-      &TagConsolidator.consolidate/1,
-      opts,
-      from,
-      state
-    )
+    state.maintenance_active != nil or protected_write? or
+      :queue.any(&match?({:maintenance, _, _, _}, &1), state.write_queue)
   end
 
   defp spawn_maintenance_task({:decay_nodes, opts, from}, state) do
@@ -1131,7 +898,7 @@ defmodule Mnemosyne.MemoryStore do
 
     task =
       Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        decay_opts = Keyword.merge(opts, backend: backend, config: config)
+        decay_opts = Keyword.merge(opts, backend: backend, config: config, repo_id: repo_id)
 
         Telemetry.span([:decay, :prune], %{repo_id: repo_id}, fn ->
           run_maintenance(&Decay.decay/1, decay_opts)
@@ -1172,31 +939,6 @@ defmodule Mnemosyne.MemoryStore do
       end)
 
     {task.ref, {:repair_graph, from}}
-  end
-
-  defp spawn_consolidation(operation, span, consolidate, opts, from, state) do
-    backend = state.backend
-    config = state.config
-    repo_id = state.repo_id
-    llm = state.llm
-    embedding = state.embedding
-    context = model_context(state, operation)
-    access_control = state.access_control
-
-    task =
-      Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        consolidation_opts =
-          opts
-          |> Keyword.merge(backend: backend, config: config, llm: llm, embedding: embedding)
-          |> Keyword.put(:access_control, access_control)
-          |> Keyword.put(:model_context, context)
-
-        Telemetry.span(span, %{repo_id: repo_id}, fn ->
-          run_maintenance(consolidate, consolidation_opts)
-        end)
-      end)
-
-    {task.ref, {operation, from}}
   end
 
   defp run_maintenance(fun, opts) do
@@ -1273,18 +1015,11 @@ defmodule Mnemosyne.MemoryStore do
     {:noreply, new_state}
   end
 
-  defp notify_maintenance(:consolidate_semantics, result, state),
-    do: notify_consolidation(:consolidation_completed, result, state)
-
-  defp notify_maintenance(:consolidate_tags, result, state),
-    do: notify_consolidation(:tag_consolidation_completed, result, state)
-
   defp notify_maintenance(:decay_nodes, result, state) do
     Notifier.safe_notify(
       state.notifier,
       state.repo_id,
-      {:decay_completed,
-       %{checked: result.checked, deleted: result.deleted, deleted_ids: result.deleted_ids}, %{}}
+      {:decay_completed, result, %{}}
     )
   end
 
@@ -1517,9 +1252,9 @@ defmodule Mnemosyne.MemoryStore do
     end
   end
 
-  # Capable backends already persisted the metadata in apply_changeset/2.
+  # Atomic backends already persisted the metadata in apply_changeset/2.
   defp maybe_update_metadata(backend_mod, metadata, bs) do
-    if map_size(metadata) == 0 or capable?(backend_mod),
+    if map_size(metadata) == 0 or atomic_ingestion?(backend_mod),
       do: {:ok, bs},
       else: backend_mod.update_metadata(metadata, bs)
   end
@@ -1556,28 +1291,14 @@ defmodule Mnemosyne.MemoryStore do
       %{
         write_queue_size: :queue.len(state.write_queue),
         write_active: if(state.write_active, do: 1, else: 0),
-        maintenance_active: if(state.maintenance_active || state.trigger_active, do: 1, else: 0),
+        maintenance_active: if(state.maintenance_active, do: 1, else: 0),
         pending_recalls: map_size(state.pending_recalls)
       },
       %{repo_id: state.repo_id, event: event}
     )
   end
 
-  defp notify_consolidation(event, result, state) do
-    Notifier.safe_notify(
-      state.notifier,
-      state.repo_id,
-      {event,
-       %{
-         checked: result.checked,
-         deleted: result.deleted,
-         merged: result.merged,
-         deleted_ids: result.deleted_ids
-       }, Map.take(result, [:remaining?])}
-    )
-  end
-
-  defp model_context(state, operation, source_id \\ nil) do
+  defp model_context(state, operation, source_id) do
     %Context{
       repo_id: state.repo_id,
       labels: state.telemetry_labels,

@@ -8,44 +8,34 @@ defmodule Mnemosyne.Pipeline.TagKeysTest do
   alias Mnemosyne.Pipeline.TagDeduplicator
   alias Mnemosyne.Pipeline.TagKeys
 
-  test "keys_match_existing_tag_rules" do
+  test "keys_match_exact_labels_and_aliases" do
     assert TagKeys.entries("Feature-Flags", ["feature_flags", "Toggles", " ", "TOGGLES"]) == [
              label: "feature flags",
-             alias: "toggles",
-             singular: "feature flag",
-             token: "feature",
-             token: "flag",
-             initials: "ff"
+             alias: "toggles"
            ]
 
-    assert TagKeys.entries("iOS", []) == [label: "ios", singular: "ios", token: "ios"]
-    assert TagKeys.entries("news", []) == [label: "news", singular: "news", token: "news"]
-
-    assert TagKeys.entries("data data pipelines", []) == [
-             label: "data data pipelines",
-             singular: "datum datum pipeline",
-             token: "datum",
-             token: "pipeline",
-             initials: "ddp"
-           ]
-
+    assert TagKeys.entries("Feature Flag", []) == [label: "feature flag"]
     assert TagKeys.entries("Database", nil) == TagKeys.entries("Database", [])
     assert TagKeys.entries(" -_ ", ["MCP", "--"]) == [alias: "mcp"]
     assert TagKeys.entries("", []) == []
+  end
 
-    assert TagKeys.candidate?("John", "John Doe")
-    refute TagKeys.candidate?("John Doe", "John")
-    refute TagKeys.candidate?("John Doe", "john-doe")
-    assert TagKeys.candidate?("Feature Flags", "feature flag rollout")
-    refute TagKeys.candidate?("io", "ios client")
-    assert TagKeys.candidate?("data data", "data data pipeline")
-    refute TagKeys.candidate?("data data", "data pipeline cache")
-    assert TagKeys.candidate?("MCP", "Model Context Protocol")
-    refute TagKeys.candidate?("Model Context Protocol", "MCP")
-    refute TagKeys.candidate?("MC", "Model Context Protocol")
-    refute TagKeys.candidate?("m", "model")
-    refute TagKeys.candidate?(" - ", "model context")
-    assert TagKeys.candidate?(["mcp"], ["model", "context", "protocol"])
+  test "owner_rank_prefers_most_linked_then_oldest_then_smallest_id" do
+    older = ~U[2026-01-01 00:00:00Z]
+    newer = ~U[2026-02-01 00:00:00Z]
+
+    ranked =
+      [
+        {"b", 1, older},
+        {"a", 1, older},
+        {"c", 1, nil},
+        {"d", 1, newer},
+        {"e", 2, newer}
+      ]
+      |> Enum.sort_by(fn {id, members, created} -> TagKeys.owner_rank(members, created, id) end)
+      |> Enum.map(&elem(&1, 0))
+
+    assert ranked == ["e", "c", "a", "b", "d"]
   end
 
   test "batch_then_owner_rewrites_once" do

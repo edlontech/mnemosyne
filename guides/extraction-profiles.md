@@ -60,7 +60,7 @@ trajectory = %Mnemosyne.Trajectory{
   Mnemosyne.ingest("my-project", trajectory, config: research_config)
 ```
 
-The replacement `config`, adapters, and `llm_opts` control this ingestion but do not enter payload identity. Ordinary trajectory embeddings use the replacement config's embedding options; per-call `embedding_opts` currently reaches only write-time intent merging. Equal pending submissions share the first admitted call's execution options; equal stored retries return the original receipt without extracting again. Recall continues to use the repository config.
+The replacement `config`, adapters, and `llm_opts` control this ingestion but do not enter payload identity. Trajectory embeddings use the replacement config's embedding options. Equal pending submissions share the first admitted call's execution options; equal stored retries return the original receipt without extracting again. Recall continues to use the repository config.
 
 ## Custom Profiles
 
@@ -88,9 +88,6 @@ Overlays are keyed by pipeline step and apply only when present:
 | Retrieval | `:get_plan` |
 | Hop control | `:multi_hop_control`, `:get_refined_query` |
 | Reasoning | `:reason_episodic`, `:reason_semantic`, `:reason_procedural` |
-| Intent merger | `:merge_intent` |
-| Semantic consolidation | `:merge_semantic` |
-| Tag consolidation | `:merge_tag` |
 
 With `config.decision` set, `:get_reward` is appended to every per-step reward question and `:salience` to every per-step "worth remembering?" question, whose probability gates fact extraction against `config.fact_gate_threshold`.
 

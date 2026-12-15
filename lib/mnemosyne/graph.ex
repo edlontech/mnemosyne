@@ -70,14 +70,22 @@ defmodule Mnemosyne.Graph do
 
   @doc "Removes a node from the graph, cleans up link references, and rebuilds indexes."
   @spec delete_node(t(), String.t()) :: t()
-  def delete_node(%__MODULE__{} = graph, id) do
-    case Map.pop(graph.nodes, id) do
-      {nil, _} ->
-        graph
+  def delete_node(%__MODULE__{} = graph, id), do: delete_nodes(graph, [id])
 
-      {_node, remaining} ->
-        cleaned = Map.new(remaining, fn {nid, node} -> {nid, remove_link_ref(node, id)} end)
-        rebuild_indexes(%{graph | nodes: cleaned})
+  @doc "Removes a batch, cleaning even one-sided links and rebuilding indexes once."
+  @spec delete_nodes(t(), [String.t()]) :: t()
+  def delete_nodes(%__MODULE__{} = graph, ids) do
+    dead = MapSet.new(Enum.filter(ids, &Map.has_key?(graph.nodes, &1)))
+
+    if MapSet.size(dead) == 0 do
+      graph
+    else
+      cleaned =
+        graph.nodes
+        |> Map.drop(ids)
+        |> Map.new(fn {id, node} -> {id, remove_link_refs(node, dead)} end)
+
+      rebuild_indexes(%{graph | nodes: cleaned})
     end
   end
 
@@ -121,9 +129,11 @@ defmodule Mnemosyne.Graph do
 
   defp maybe_index_subgoal(graph, _node, _id), do: graph
 
-  defp remove_link_ref(node, id) do
-    updated_links = Map.new(node.links, fn {type, ids} -> {type, MapSet.delete(ids, id)} end)
-    %{node | links: updated_links}
+  defp remove_link_refs(node, dead) do
+    links =
+      Map.new(node.links, fn {type, targets} -> {type, MapSet.difference(targets, dead)} end)
+
+    %{node | links: links}
   end
 
   defp apply_additions(graph, additions) do

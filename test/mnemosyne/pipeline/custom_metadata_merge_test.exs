@@ -2,94 +2,13 @@ defmodule Mnemosyne.Pipeline.CustomMetadataMergeTest do
   use ExUnit.Case, async: true
   use Mimic
 
-  alias Mnemosyne.Config
-  alias Mnemosyne.Embedding
   alias Mnemosyne.Graph.Changeset
-  alias Mnemosyne.Graph.Node.Semantic
   alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.GraphBackends.InMemory
-  alias Mnemosyne.LLM
-  alias Mnemosyne.MockEmbedding
-  alias Mnemosyne.MockLLM
   alias Mnemosyne.NodeMetadata
-  alias Mnemosyne.Pipeline.SemanticConsolidator
   alias Mnemosyne.Pipeline.TagDeduplicator
 
   setup :set_mimic_from_context
-
-  test "semantic consolidation transfers caller data with survivor keys winning" do
-    survivor = %Semantic{
-      id: "survivor",
-      proposition: "Requests time out",
-      confidence: 1.0,
-      embedding: [1.0, 0.0]
-    }
-
-    removed = %{survivor | id: "removed", proposition: "Upstream requests time out"}
-    tag = %Tag{id: "tag", label: "timeouts"}
-
-    changeset =
-      Changeset.new()
-      |> Changeset.add_node(survivor)
-      |> Changeset.add_node(removed)
-      |> Changeset.add_node(tag)
-      |> Changeset.add_link(survivor.id, tag.id, :membership)
-      |> Changeset.add_link(removed.id, tag.id, :membership)
-
-    {:ok, backend} = InMemory.init([])
-    {:ok, backend} = InMemory.apply_changeset(changeset, backend)
-
-    {:ok, backend} =
-      InMemory.update_metadata(
-        %{
-          survivor.id =>
-            NodeMetadata.new(
-              custom: %{shared: "caller-only-marker", survivor: true},
-              access_count: 100
-            ),
-          removed.id => NodeMetadata.new(custom: %{shared: "removed", removed: true})
-        },
-        backend
-      )
-
-    expect(MockLLM, :chat_structured, fn messages, _schema, _opts ->
-      refute inspect(messages) =~ "caller-only-marker"
-
-      {:ok,
-       %LLM.Response{
-         content: %{merged_statement: "Merged fact", relationship: "SAME_TOPIC_MERGE_WELL"},
-         model: "mock:test",
-         usage: %{}
-       }}
-    end)
-
-    expect(MockEmbedding, :embed, fn "Merged fact", _opts ->
-      {:ok, %Embedding.Response{vectors: [[1.0, 0.0]], model: "mock:embed", usage: %{}}}
-    end)
-
-    config = %Config{
-      llm: %{model: "mock:test", opts: %{}},
-      embedding: %{model: "mock:embed", opts: %{}},
-      value_function: %{params: %{semantic: %{lambda: 0.0}}}
-    }
-
-    assert {:ok, %{merged: 1}, {InMemory, backend}} =
-             SemanticConsolidator.consolidate(
-               backend: {InMemory, backend},
-               config: config,
-               llm: MockLLM,
-               embedding: MockEmbedding
-             )
-
-    assert {:ok, metadata, _} = InMemory.get_metadata([survivor.id, removed.id], backend)
-    assert Map.keys(metadata) == ["survivor"]
-
-    assert metadata["survivor"].custom == %{
-             shared: "caller-only-marker",
-             survivor: true,
-             removed: true
-           }
-  end
 
   test "tag deduplication combines batch and stored custom maps with survivor keys winning" do
     existing = %Tag{id: "stored", label: "timeouts"}

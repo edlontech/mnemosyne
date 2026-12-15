@@ -1,6 +1,6 @@
 # Custom Adapters
 
-Mnemosyne uses pluggable LLM and embedding adapters during blocking ingestion, recall, and maintenance operations.
+Mnemosyne uses pluggable LLM and embedding adapters during ingestion and recall.
 
 ## LLM Behaviour
 
@@ -46,7 +46,7 @@ defmodule MyApp.LLMAdapter do
 end
 ```
 
-`chat/2` returns string content. Mnemosyne uses it for reward inference. `chat_structured/3` receives a Zoi schema and returns parsed content; it is used for step annotation (state and subgoal), semantic, procedural, and return extraction, recall planning, multi-hop control and refinement, typed reasoning, intent merging, and semantic consolidation.
+`chat/2` returns string content. Mnemosyne uses it for reward inference. `chat_structured/3` receives a Zoi schema and returns parsed content; it is used for step annotation (state and subgoal), semantic, procedural, and return extraction, recall planning, multi-hop control and refinement, and typed reasoning.
 
 ### Decision models
 
@@ -186,7 +186,7 @@ Mnemosyne.ingest("special-repo", trajectory,
 )
 ```
 
-The replacement config controls ordinary trajectory embedding calls, while `llm_opts` is merged into ingestion LLM calls where used. Per-ingestion `embedding_opts` currently reaches only write-time intent merging. These execution choices do not enter payload identity. Equal pending submissions coalesce under the first admitted call's choices, and equal persisted retries return the original receipt without invoking adapters again. Per-ingestion config replacement does not affect recall; recall uses the repository config and adapters.
+The replacement config controls trajectory embedding calls, while `llm_opts` is merged into ingestion LLM calls where used. These execution choices do not enter payload identity. Equal pending submissions coalesce under the first admitted call's choices, and equal persisted retries return the original receipt without invoking adapters again. Per-ingestion config replacement does not affect recall; recall uses the repository config and adapters.
 
 ## Per-Step Model Overrides
 
@@ -213,9 +213,6 @@ An override model replaces the base model; override options merge over base opti
 | Retrieval | `get_plan` | `chat_structured` |
 | Hop control | `multi_hop_control`, `get_refined_query` | `chat_structured` |
 | Reasoning | `reason_episodic`, `reason_semantic`, `reason_procedural` | `chat_structured` |
-| Intent merger | `merge_intent` | `chat_structured` |
-| Semantic consolidation | `merge_semantic` | `chat_structured` |
-| Tag consolidation | `merge_tag` | `chat_structured` |
 
 ## Error Handling
 

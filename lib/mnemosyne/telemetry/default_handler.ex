@@ -84,8 +84,6 @@ defmodule Mnemosyne.Telemetry.DefaultHandler do
       |> maybe_add("steps", measurements[:step_count])
       |> maybe_add("checked", measurements[:checked])
       |> maybe_add("deleted", measurements[:deleted])
-      |> maybe_add("merged", measurements[:merged])
-      |> maybe_add("rewrites", measurements[:rewrites])
       |> maybe_add("model", metadata[:model])
       |> maybe_add("requested_model", metadata[:requested_model])
       |> maybe_add("response_model", metadata[:response_model])

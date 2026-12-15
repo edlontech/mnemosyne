@@ -12,6 +12,7 @@ defmodule Mnemosyne.GraphBackends.InMemoryTest do
   alias Mnemosyne.GraphBackends.InMemory
   alias Mnemosyne.IngestionReceipt
   alias Mnemosyne.NodeMetadata
+  alias Mnemosyne.Pipeline.Forget
 
   @test_vector List.duplicate(0.1, 128)
   @alt_vector List.duplicate(0.2, 128)
@@ -194,6 +195,73 @@ defmodule Mnemosyne.GraphBackends.InMemoryTest do
 
       assert {:ok, nil, ^state} = InMemory.get_node("s1", state)
       assert {:ok, ^record, ^state} = InMemory.get_ingestion("source-1", state)
+    end
+  end
+
+  describe "exact tag reuse" do
+    test "direct writes and committed receipts reuse the exact owner in the incoming audience" do
+      private = [{"team", "red"}]
+      {:ok, state} = InMemory.init([])
+
+      {:ok, state} =
+        InMemory.apply_changeset(
+          %Changeset{
+            additions: [
+              %Tag{id: "public", label: "cloud"},
+              %Tag{id: "private", label: "platform", aliases: ["Cloud"]}
+            ],
+            metadata: %{"private" => NodeMetadata.new(audience: private)}
+          },
+          state
+        )
+
+      cs = %Changeset{
+        additions: [%Tag{id: "temp", label: "CLOUD"}, semantic_node("f", @test_vector)],
+        links: [{"temp", "f", :membership}],
+        metadata: %{
+          "temp" => NodeMetadata.new(audience: private, access_count: 7),
+          "f" => NodeMetadata.new(audience: private)
+        }
+      }
+
+      {:ok, direct} = InMemory.apply_changeset(cs, state)
+      assert {:ok, nil, ^direct} = InMemory.get_node("temp", direct)
+      assert direct.metadata["private"].access_count == 7
+
+      record = ingestion_record(node_ids: ["temp", "f"])
+
+      assert {:ok, :inserted, %{node_ids: ["f"]} = receipt, state} =
+               InMemory.commit_ingestion(record, cs, state)
+
+      assert state.graph.nodes["f"].links.membership == MapSet.new(["private"])
+      assert {:ok, :existing, ^receipt, ^state} = InMemory.commit_ingestion(record, cs, state)
+
+      assert {:ok, %{deleted_ids: deleted}, {InMemory, _state}} =
+               Forget.forget("source-1", backend: {InMemory, state})
+
+      assert Enum.sort(deleted) == ["f", "private"]
+    end
+
+    test "redirects new tags to the oldest owner but keeps an in-place update to a duplicate" do
+      {:ok, state} = InMemory.init([])
+      t = ~U[2020-01-01 00:00:00Z]
+      owner = %Tag{id: "owner", label: "cloud", created_at: t}
+      legacy = %Tag{id: "legacy", label: "CLOUD", created_at: DateTime.add(t, 1)}
+      {:ok, state} = InMemory.apply_changeset(%Changeset{additions: [owner, legacy]}, state)
+
+      cs = %Changeset{
+        additions: [
+          %{legacy | aliases: ["edit"]},
+          %Tag{id: "new", label: "Cloud"},
+          semantic_node("f", @test_vector)
+        ],
+        links: [{"f", "new", :membership}]
+      }
+
+      {:ok, state} = InMemory.apply_changeset(cs, state)
+      assert state.graph.nodes["legacy"].aliases == ["edit"]
+      assert state.graph.nodes["f"].links.membership == MapSet.new(["owner"])
+      refute Map.has_key?(state.graph.nodes, "new")
     end
   end
 

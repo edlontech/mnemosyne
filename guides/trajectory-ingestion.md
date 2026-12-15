@@ -49,7 +49,7 @@ When it is set:
 - The step annotation and fact extraction prompts are shown the date, so relative expressions such as "today" can be stored as absolute dates.
 - The episodic, source, subgoal, semantic, and procedural nodes from that ingestion get `created_at` set to `occurred_at`. The reasoning prompts print that timestamp next to each memory.
 
-`occurred_at` must be a `DateTime` or `nil`. It does not change `Mnemosyne.NodeMetadata.created_at`, so recency scoring, decay, and `latest/3` still follow ingestion time. Tags and Intents keep their own creation time because they are shared across ingestions.
+`occurred_at` must be a `DateTime` or `nil`. It does not change `Mnemosyne.NodeMetadata.created_at`, so recency scoring, decay, and `latest/3` still follow ingestion time. Tags and Intents use their own creation time rather than `occurred_at`.
 
 When set, `occurred_at` is part of ingestion payload identity: the same `source_id` with a different instant is a source conflict. Trajectories without it keep the digest they had before this field existed. To answer a past question against the date it was asked, see the `:now` option in [Retrieval and Recall](retrieval-and-recall.md#reference-time).
 
@@ -69,9 +69,13 @@ end)
 
 For recalled memories, pass `Enum.map(memories.touched_nodes, & &1.id)` to the same API. Protected repositories require the usual `authorization:` option.
 
-Custom metadata survives persistence, access-count updates, and node merges. Tag deduplication, intent merging, and semantic consolidation combine maps shallowly: the surviving node's value wins for duplicate keys, including nested maps. Existing DETS records without this field load with `%{}`; past trajectory metadata is not backfilled.
+Custom metadata survives persistence and access-count updates. When ingestion reuses a tag, it combines the custom maps shallowly: the retained tag's value wins for duplicate keys, including nested maps. Existing DETS records without this field load with `%{}`; past trajectory metadata is not backfilled.
 
 Metadata remains part of ingestion payload identity. Changing it while reusing a stored `source_id` returns a source-conflict error rather than updating the existing memory.
+
+## Tag Reuse
+
+Ingestion lowercases new Tag labels and collapses runs of whitespace, underscores, and hyphens into a single space. For example, `Cache-Control` and `cache_control` both become `cache control`. A new tag reuses a stored tag only when its normalized label exactly matches the stored label or alias in the same audience. Plural or fuzzy matches do not trigger reuse, and Intent nodes remain separate.
 
 ## Blocking Stored-or-Error Boundary
 
@@ -105,7 +109,7 @@ Mnemosyne.ingest("support", trajectory,
 )
 ```
 
-The replacement config controls ordinary trajectory embedding calls, and `llm_opts` flows through ingestion LLM stages where used. Ingestion no longer uses `embedding_opts` for merging. Similarity checks, model synthesis and re-embedding of intents run later with the repository's [maintenance configuration](graph-maintenance.md#intent-consolidation). Exact tag and alias reuse still happens before commit. Similar intents remain visible separately unless the application runs maintenance. Execution options do not enter payload identity. The first admitted call owns execution for coalesced work; later equal callers' overrides are ignored, and an equal stored retry returns the original receipt without rerunning adapters.
+The replacement config controls trajectory embedding calls, and `llm_opts` flows through ingestion LLM stages where used. Execution options do not enter payload identity. The first admitted call owns execution for coalesced work; later equal callers' overrides are ignored, and an equal stored retry returns the original receipt without rerunning adapters.
 
 ## Recall During Active Work
 

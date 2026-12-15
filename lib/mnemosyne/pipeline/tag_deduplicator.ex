@@ -15,9 +15,8 @@ defmodule Mnemosyne.Pipeline.TagDeduplicator do
   `batch/1` when given `backend: nil` because the backend resolves stored
   owners in its own commit.
 
-  A stored tag also matches through its `aliases`, the labels of tags
-  that `Mnemosyne.Pipeline.TagConsolidator` merged into it. Tags stored
-  before normalization only match once the consolidator rewrites them.
+  A stored tag also matches through its `aliases`. Tags stored before
+  normalization do not match normalized labels.
   """
 
   alias Mnemosyne.Graph.Changeset

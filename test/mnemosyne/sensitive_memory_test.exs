@@ -38,7 +38,6 @@ defmodule Mnemosyne.SensitiveMemoryTest do
   alias Mnemosyne.MockLLM
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.Ingestion
-  alias Mnemosyne.Pipeline.SemanticConsolidator
   alias Mnemosyne.Supervisor, as: MneSupervisor
   alias Mnemosyne.Trajectory
 
@@ -410,15 +409,9 @@ defmodule Mnemosyne.SensitiveMemoryTest do
     assert {:ok, _} = open(ctx)
     opts = [supervisor: ctx.sup]
     assert {:error, _} = Mnemosyne.delete_nodes(ctx.repo, ["secret"], opts)
-    assert {:error, _} = Mnemosyne.consolidate_semantics(ctx.repo, opts)
     assert {:error, _} = Mnemosyne.decay_nodes(ctx.repo, opts)
     assert {:error, _} = Mnemosyne.validate_episodic(ctx.repo, opts)
     assert {:error, _} = Mnemosyne.repair_graph(ctx.repo, opts)
-  end
-
-  test "tag consolidation requires authorization on a protected repo", ctx do
-    assert {:ok, _} = open(ctx)
-    assert {:error, _} = Mnemosyne.consolidate_tags(ctx.repo, supervisor: ctx.sup)
   end
 
   test "ingestion waits for protected maintenance instead of being overwritten by its snapshot",
@@ -426,12 +419,13 @@ defmodule Mnemosyne.SensitiveMemoryTest do
     assert {:ok, store} = open(ctx)
     parent = self()
 
-    stub(SemanticConsolidator, :consolidate, fn opts ->
-      send(parent, {:maintenance_started, self()})
-
-      receive do
-        :finish -> {:ok, %{checked: 0, deleted: 0, merged: 0, deleted_ids: []}, opts[:backend]}
+    stub(InMemory, :delete_nodes, fn ids, state ->
+      if Process.put(:paused, true) == nil do
+        send(parent, {:maintenance_started, self()})
+        assert_receive :finish, 5_000
       end
+
+      Mimic.call_original(InMemory, :delete_nodes, [ids, state])
     end)
 
     stub(Ingestion, :run, fn _trajectory, _opts ->
@@ -445,11 +439,12 @@ defmodule Mnemosyne.SensitiveMemoryTest do
        })}
     end)
 
-    allow(SemanticConsolidator, self(), store)
+    allow(InMemory, self(), store)
     allow(Ingestion, self(), store)
     opts = [supervisor: ctx.sup, authorization: auth()]
-    assert :ok = Mnemosyne.consolidate_semantics(ctx.repo, opts)
+    decay = Task.async(fn -> Mnemosyne.decay_nodes(ctx.repo, opts) end)
     assert_receive {:maintenance_started, worker}
+    assert Task.yield(decay, 0) == nil
 
     trajectory = %Trajectory{
       source_id: "during-maintenance",
@@ -463,6 +458,7 @@ defmodule Mnemosyne.SensitiveMemoryTest do
     ref = task.ref
     refute_receive {^ref, _}, 50
     send(worker, :finish)
+    assert {:ok, %{cursor: nil}} = Task.await(decay)
     assert {:ok, _receipt} = Task.await(task)
 
     assert {:ok, %Semantic{id: "after-maintenance"}} =
