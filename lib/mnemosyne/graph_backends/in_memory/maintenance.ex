@@ -8,7 +8,9 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
   alias Mnemosyne.Graph.Node.Semantic
   alias Mnemosyne.Graph.Node.Tag
   alias Mnemosyne.Graph.Similarity
+  alias Mnemosyne.GraphBackends.InMemory
   alias Mnemosyne.GraphBackends.InMemory.Work
+  alias Mnemosyne.MaintenanceBackend
   alias Mnemosyne.NodeMetadata
   alias Mnemosyne.Pipeline.SemanticConsolidator
   alias Mnemosyne.Pipeline.TagConsolidator
@@ -18,8 +20,11 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
   @lease_ms :timer.minutes(5)
   @retry_ms :timer.seconds(1)
 
-  # Exact reuse applies to new IDs. In-place tag updates (repair/consolidation)
-  # retain their identity, even in a legacy graph with duplicate owners.
+  @doc """
+  Rewrites new tags to reuse same-audience owners with an exact label or alias match.
+  In-place tag updates retain their IDs even if the graph has duplicate owners.
+  """
+  @spec resolve(Changeset.t(), InMemory.t()) :: Changeset.t()
   def resolve(cs, state) do
     incoming =
       for %Tag{} = tag <- cs.additions, not Map.has_key?(state.graph.nodes, tag.id), do: tag
@@ -50,6 +55,9 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
   defp tag_rank(state, tag),
     do: TagConsolidator.survivor_rank(length(members(state, tag)), tag.created_at, tag.id)
 
+  @doc "Returns the subject and ranked candidates with their dependency revisions, or `{:error, :stale}`."
+  @spec candidates(MaintenanceBackend.item(), keyword(), InMemory.t()) ::
+          {:ok, MaintenanceBackend.evidence(), InMemory.t()} | {:error, :stale}
   def candidates(item, opts, state) do
     with :ok <- validate(item, state) do
       subject = Map.fetch!(state.graph.nodes, item.id)
@@ -143,7 +151,12 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
     {%{proposition: fact.proposition, metadata: if(meta, do: %{meta | custom: %{}})}, []}
   end
 
-  # Only policy-approved fields are patches. Edges and metadata come from the live graph.
+  @doc """
+  Builds the survivor update from approved fields and live links and metadata.
+  Returns `{:error, :stale}` if the pair no longer qualifies. The caller removes the loser.
+  """
+  @spec merge_changeset(MaintenanceBackend.item(), MaintenanceBackend.decision(), InMemory.t()) ::
+          {:ok, Changeset.t()} | {:error, :stale}
   def merge_changeset(item, %{survivor: keep, loser: drop} = decision, state) do
     survivor = state.graph.nodes[keep]
     loser = state.graph.nodes[drop]
@@ -202,6 +215,9 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
   defp patch_fields(%Intent{}), do: [:description, :embedding]
   defp patch_fields(%Semantic{}), do: [:proposition, :embedding]
 
+  @doc "Leases up to `limit` ready items for the operation; returns an empty list if none are ready."
+  @spec claim_work(MaintenanceBackend.op(), pos_integer(), InMemory.t()) ::
+          {:ok, [MaintenanceBackend.item()], InMemory.t()}
   def claim_work(op, limit, state) when is_integer(limit) and limit > 0 do
     now = now()
 
@@ -228,6 +244,8 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
     {:ok, items, %{state | leases: leases}}
   end
 
+  @doc "Checks whether the operation has any work ready to claim, without changing state."
+  @spec work_available?(MaintenanceBackend.op(), InMemory.t()) :: {:ok, boolean(), InMemory.t()}
   def work_available?(op, state) do
     now = now()
     {:ok, Enum.any?(state.work.pending[op], fn {id, _rev} -> ready?(state, id, now) end), state}
@@ -252,19 +270,28 @@ defmodule Mnemosyne.GraphBackends.InMemory.Maintenance do
     end
   end
 
+  @doc "Releases the current claim and delays retry; a stale claim leaves state unchanged."
+  @spec release_work(MaintenanceBackend.item(), InMemory.t()) ::
+          {:ok, InMemory.t()} | {:error, :stale}
   def release_work(item, state) do
     with :ok <- validate(item, state) do
       {:ok, %{state | leases: Map.put(state.leases, item.id, {nil, now() + @retry_ms})}}
     end
   end
 
+  @doc "Completes the work and clears its lease only if the claim and observed revisions are current."
+  @spec ack(MaintenanceBackend.item(), InMemory.t()) :: {:ok, InMemory.t()} | {:error, :stale}
   def ack(item, state) do
     with :ok <- validate(item, state), {:ok, work} <- Work.complete(state.work, item) do
       {:ok, %{state | leases: Map.delete(state.leases, item.id), work: work}}
     end
   end
 
-  # Expand both neighborhoods: removing evidence changes a decision just as adding it does.
+  @doc """
+  Refreshes pending work and drops leases for subjects affected by graph changes.
+  Checks both the old and new neighborhoods because removing evidence can change a decision.
+  """
+  @spec invalidate(InMemory.t(), InMemory.t(), [MaintenanceBackend.id()]) :: InMemory.t()
   def invalidate(after_state, before, ids) do
     affected =
       for id <- Enum.uniq(ids),
