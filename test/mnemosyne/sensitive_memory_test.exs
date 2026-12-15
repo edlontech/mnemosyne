@@ -442,8 +442,9 @@ defmodule Mnemosyne.SensitiveMemoryTest do
     allow(InMemory, self(), store)
     allow(Ingestion, self(), store)
     opts = [supervisor: ctx.sup, authorization: auth()]
-    assert :ok = Mnemosyne.decay_nodes(ctx.repo, opts)
+    decay = Task.async(fn -> Mnemosyne.decay_nodes(ctx.repo, opts) end)
     assert_receive {:maintenance_started, worker}
+    assert Task.yield(decay, 0) == nil
 
     trajectory = %Trajectory{
       source_id: "during-maintenance",
@@ -457,6 +458,7 @@ defmodule Mnemosyne.SensitiveMemoryTest do
     ref = task.ref
     refute_receive {^ref, _}, 50
     send(worker, :finish)
+    assert {:ok, %{cursor: nil}} = Task.await(decay)
     assert {:ok, _receipt} = Task.await(task)
 
     assert {:ok, %Semantic{id: "after-maintenance"}} =

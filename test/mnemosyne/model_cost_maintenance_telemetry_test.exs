@@ -51,7 +51,9 @@ defmodule Mnemosyne.ModelCostMaintenanceTelemetryTest do
     {supervisor, repo_id, _labels} = start_repo()
     seed_semantic_pair(supervisor, repo_id)
 
-    assert :ok = Mnemosyne.decay_nodes(repo_id, supervisor: supervisor, threshold: 0.0)
+    assert {:ok, %{deleted: 0}} =
+             Mnemosyne.decay_nodes(repo_id, supervisor: supervisor, threshold: 0.0)
+
     assert_receive {:maintenance, [:mnemosyne, :decay, :prune, :stop], _, _}, 1_000
 
     assert :ok = Mnemosyne.validate_episodic(repo_id, supervisor: supervisor)

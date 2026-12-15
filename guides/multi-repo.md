@@ -56,7 +56,7 @@ All other operations also take a repo ID first:
 {:ok, memories} = Mnemosyne.recall("project-alpha", "How does caching work?")
 graph = Mnemosyne.get_graph("project-alpha")
 :ok = Mnemosyne.delete_nodes("project-alpha", ["node-1"])
-:ok = Mnemosyne.decay_nodes("project-alpha")
+{:ok, summary} = Mnemosyne.decay_nodes("project-alpha")
 ```
 
 Deleting or decaying nodes in a repo leaves its ingestion records intact.

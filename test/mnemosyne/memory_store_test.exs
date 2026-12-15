@@ -1124,15 +1124,14 @@ defmodule Mnemosyne.MemoryStoreTest do
 
       assert_eventually(Graph.get_node(MemoryStore.get_graph(pid), "s-old") != nil)
 
-      :ok = MemoryStore.decay_nodes(pid)
-
-      assert_eventually(Graph.get_node(MemoryStore.get_graph(pid), "s-old") == nil)
+      assert {:ok, %{deleted_ids: ["s-old"], cursor: nil}} = MemoryStore.decay_nodes(pid)
+      assert Graph.get_node(MemoryStore.get_graph(pid), "s-old") == nil
     end
 
     test "handles empty graph without error", %{tmp_dir: tmp_dir} do
       pid = start_store(tmp_dir)
 
-      :ok = MemoryStore.decay_nodes(pid)
+      assert {:ok, %{deleted: 0, cursor: nil}} = MemoryStore.decay_nodes(pid)
       assert %Graph{} = MemoryStore.get_graph(pid)
     end
 
@@ -1145,7 +1144,7 @@ defmodule Mnemosyne.MemoryStoreTest do
       second = :gen_server.send_request(pid, request)
       :sys.resume(pid)
 
-      assert {:reply, :ok} = :gen_server.receive_response(first, 1_000)
+      assert {:reply, {:ok, %{cursor: nil}}} = :gen_server.receive_response(first, 1_000)
 
       assert {:reply, {:error, %Mnemosyne.Errors.Invalid.AccessError{reason: :maintenance_busy}}} =
                :gen_server.receive_response(second, 1_000)
@@ -1177,9 +1176,8 @@ defmodule Mnemosyne.MemoryStoreTest do
 
       assert_eventually(Graph.get_node(MemoryStore.get_graph(pid), "s-persist") != nil)
 
-      :ok = MemoryStore.decay_nodes(pid)
-
-      assert_eventually(Graph.get_node(MemoryStore.get_graph(pid), "s-persist") == nil)
+      assert {:ok, %{deleted: 1}} = MemoryStore.decay_nodes(pid)
+      assert Graph.get_node(MemoryStore.get_graph(pid), "s-persist") == nil
     end
   end
 
@@ -1203,11 +1201,12 @@ defmodule Mnemosyne.MemoryStoreTest do
       assert_eventually(Graph.get_node(MemoryStore.get_graph(pid), "stale-1") != nil)
 
       # Fire both lanes at once: maintenance (decay) and write (add node)
-      :ok = MemoryStore.decay_nodes(pid)
+      decay = Task.async(fn -> MemoryStore.decay_nodes(pid) end)
       new_node = make_semantic("new-1", "Fresh fact")
       :ok = MemoryStore.apply_changeset(pid, Changeset.add_node(Changeset.new(), new_node))
 
-      assert_eventually(Graph.get_node(MemoryStore.get_graph(pid), "stale-1") == nil)
+      assert {:ok, _} = Task.await(decay)
+      assert Graph.get_node(MemoryStore.get_graph(pid), "stale-1") == nil
 
       # Verify the store is still functional by issuing a new write
       fresh_node = make_semantic("new-2", "Post-maintenance fact")

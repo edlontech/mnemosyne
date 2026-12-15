@@ -497,7 +497,7 @@ defmodule MnemosyneTest do
       start_supervisor(tmp_dir)
       repo = open_test_repo(tmp_dir)
 
-      assert :ok = Mnemosyne.decay_nodes(repo)
+      assert {:ok, %{deleted: 0, cursor: nil, more?: false}} = Mnemosyne.decay_nodes(repo)
     end
 
     test "returns error when repo does not exist", %{tmp_dir: tmp_dir} do

@@ -123,9 +123,9 @@ defmodule Mnemosyne.MemoryStore do
   end
 
   @doc "Prunes low-utility nodes via decay scoring."
-  @spec decay_nodes(GenServer.server(), keyword()) :: :ok | {:error, AccessError.t()}
+  @spec decay_nodes(GenServer.server(), keyword()) :: {:ok, Decay.summary()} | {:error, term()}
   def decay_nodes(server, opts \\ []) do
-    GenServer.call(server, {:maintenance, :decay_nodes, opts})
+    GenServer.call(server, {:maintenance, :decay_nodes, opts}, :infinity)
   end
 
   @doc "Validates episodic grounding and penalizes weakly grounded nodes."
@@ -252,9 +252,12 @@ defmodule Mnemosyne.MemoryStore do
   end
 
   @impl true
-  def handle_call({:maintenance, operation, opts}, _from, state)
+  def handle_call({:maintenance, operation, opts}, from, state)
       when operation in @maintenance_operations do
-    case admit_maintenance(operation, opts, state) do
+    waiter = if operation == :decay_nodes, do: from
+
+    case admit_maintenance(operation, opts, state, waiter) do
+      {:ok, state} when not is_nil(waiter) -> {:noreply, state}
       {:ok, state} -> {:reply, :ok, state}
       {:error, _} = error -> {:reply, error, state}
     end
@@ -596,8 +599,8 @@ defmodule Mnemosyne.MemoryStore do
     dispatch_write(%{state | backend: update_access_metadata(ids, state.backend)})
   end
 
-  defp start_write({:maintenance, operation, opts}, state) do
-    active = spawn_maintenance_task({operation, opts, nil}, state)
+  defp start_write({:maintenance, operation, opts, from}, state) do
+    active = spawn_maintenance_task({operation, opts, from}, state)
     state = %{state | maintenance_active: active}
     emit_queue_telemetry(state, :maintenance_start)
     state
@@ -865,7 +868,7 @@ defmodule Mnemosyne.MemoryStore do
 
   # -- Private: Maintenance Lane --
 
-  defp admit_maintenance(operation, opts, state) do
+  defp admit_maintenance(operation, opts, state, from \\ nil) do
     with :ok <-
            AccessControl.member(
              state.access_control,
@@ -874,7 +877,7 @@ defmodule Mnemosyne.MemoryStore do
            ) do
       if maintenance_busy?(state),
         do: {:error, AccessError.exception(reason: :maintenance_busy)},
-        else: {:ok, enqueue_or_dispatch_write({:maintenance, operation, opts}, state)}
+        else: {:ok, enqueue_or_dispatch_write({:maintenance, operation, opts, from}, state)}
     end
   end
 
@@ -885,7 +888,7 @@ defmodule Mnemosyne.MemoryStore do
         (state.write_active != nil or map_size(state.pending_ingestions) > 0)
 
     state.maintenance_active != nil or protected_write? or
-      :queue.any(&match?({:maintenance, _, _}, &1), state.write_queue)
+      :queue.any(&match?({:maintenance, _, _, _}, &1), state.write_queue)
   end
 
   defp spawn_maintenance_task({:decay_nodes, opts, from}, state) do
@@ -895,7 +898,7 @@ defmodule Mnemosyne.MemoryStore do
 
     task =
       Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-        decay_opts = Keyword.merge(opts, backend: backend, config: config)
+        decay_opts = Keyword.merge(opts, backend: backend, config: config, repo_id: repo_id)
 
         Telemetry.span([:decay, :prune], %{repo_id: repo_id}, fn ->
           run_maintenance(&Decay.decay/1, decay_opts)
@@ -1016,8 +1019,7 @@ defmodule Mnemosyne.MemoryStore do
     Notifier.safe_notify(
       state.notifier,
       state.repo_id,
-      {:decay_completed,
-       %{checked: result.checked, deleted: result.deleted, deleted_ids: result.deleted_ids}, %{}}
+      {:decay_completed, result, %{}}
     )
   end
 

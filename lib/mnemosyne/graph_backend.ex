@@ -131,7 +131,34 @@ defmodule Mnemosyne.GraphBackend do
 
   @callback atomic_ingestion?() :: boolean()
 
-  @optional_callbacks get_tags_by_labels: 2,
+  @doc """
+  Optionally process one indexed batch. Recheck current utility before deleting
+  nodes and metadata, prune affected routing orphans, and preserve receipts.
+  Seek strictly past `position` at the supplied cutoff. Return `next_key` as
+  `{type, policy_key, deadline, id}` for the last processed candidate if more
+  remain, or `nil` at the end of the pass.
+  """
+  @callback decay_batch(
+              %{
+                position: Mnemosyne.Pipeline.DecayCursor.key() | nil,
+                policies: %{atom() => Mnemosyne.DecayPolicy.t()},
+                now: DateTime.t(),
+                batch_size: pos_integer()
+              },
+              state()
+            ) ::
+              {:ok,
+               %{
+                 checked: non_neg_integer(),
+                 deleted: non_neg_integer(),
+                 deleted_ids: [String.t()],
+                 next_key: Mnemosyne.Pipeline.DecayCursor.key() | nil,
+                 more?: boolean()
+               }, state()}
+              | {:error, term()}
+
+  @optional_callbacks decay_batch: 2,
+                      get_tags_by_labels: 2,
                       get_nearest_nodes: 5,
                       record_access: 3,
                       atomic_ingestion?: 0

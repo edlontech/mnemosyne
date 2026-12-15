@@ -107,7 +107,7 @@ defmodule Mnemosyne.MaintenanceTelemetryTest do
 
       assert_eventually(length(Graph.nodes_by_type(MemoryStore.get_graph(store), :semantic)) == 2)
 
-      :ok = MemoryStore.decay_nodes(store)
+      assert {:ok, %{cursor: nil}} = MemoryStore.decay_nodes(store)
 
       assert_receive {:telemetry, [:mnemosyne, :decay, :prune, :start], %{monotonic_time: _},
                       %{repo_id: @test_repo_id}},

@@ -121,11 +121,11 @@ defmodule Mnemosyne.NotifierIntegrationTest do
         Enum.any?(TestNotifier.events(repo_id), &match?({:changeset_applied, _, %{}}, &1))
       )
 
-      :ok = MemoryStore.decay_nodes(pid)
+      assert {:ok, summary} = MemoryStore.decay_nodes(pid)
 
       assert_eventually(
         Enum.any?(TestNotifier.events(repo_id), fn
-          {:decay_completed, %{checked: _, deleted: _, deleted_ids: _}, %{}} -> true
+          {:decay_completed, ^summary, %{}} -> true
           _ -> false
         end)
       )

@@ -471,12 +471,15 @@ defmodule Mnemosyne do
   end
 
   @doc """
-  Prunes low-utility nodes from the repo's graph via decay scoring asynchronously.
+  Prunes low-utility nodes and waits for the batch to finish.
 
-  Scores nodes on recency, frequency, and reward signals and removes those
-  below the threshold. Cleans up orphaned Tags/Intents after deletion. Returns
-  immediately; pruning runs in the background. Subscribe to Notifier events
-  (`:decay_completed`) to observe results. Protected repos require trusted
+  Returns `{:ok, summary}` with `checked`, `deleted`, `deleted_ids`, `more?`
+  and `cursor`. Pass a non-nil cursor back with the same repo, node types
+  and scoring policy to continue. A nil cursor marks the end of this pass.
+  The `:decay_completed` event carries the same summary.
+
+  Indexed backends process one batch and remove newly orphaned Tags/Intents.
+  Backends without `decay_batch/2` perform a full pass. Protected repos require trusted
   repo membership via `:authorization` and an idle write lane. Returns
   `{:error, %AccessError{reason: :maintenance_busy}}` while another
   maintenance task runs.
@@ -484,9 +487,13 @@ defmodule Mnemosyne do
   ## Options
 
     * `:supervisor` - Name of the Mnemosyne supervisor. Defaults to `Mnemosyne.Supervisor`.
+    * `:threshold` - minimum score to retain (default `0.1`).
+    * `:node_types` - types to prune (default `[:semantic, :procedural]`).
+    * `:batch_size` - positive candidate limit for indexed backends (default `500`).
+    * `:cursor` - opaque continuation from the previous batch. Omit to start a new pass.
   """
   @spec decay_nodes(String.t(), keyword()) ::
-          :ok | {:error, Mnemosyne.Errors.error()}
+          {:ok, Mnemosyne.Pipeline.Decay.summary()} | {:error, term()}
   def decay_nodes(repo_id, opts \\ []) do
     with {:ok, pid} <- lookup_repo(repo_id, opts) do
       MemoryStore.decay_nodes(pid, opts)

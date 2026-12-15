@@ -23,6 +23,8 @@ defmodule Mnemosyne.Notifier do
           | {:ingestion_forgotten, Mnemosyne.Pipeline.Forget.result(), metadata()}
           | {:decay_completed,
              %{
+               optional(:cursor) => String.t() | nil,
+               optional(:more?) => boolean(),
                checked: non_neg_integer(),
                deleted: non_neg_integer(),
                deleted_ids: [String.t()]
