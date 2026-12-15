@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.12.0-rc.1](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.12.0-rc.0...mnemosyne-v0.12.0-rc.1) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **maintenance:** return synchronous decay batches with resumable cursors
+* **maintenance:** remove tag, intent and semantic consolidation
+
+### Features
+
+* **maintenance:** return synchronous decay batches with resumable cursors ([09c4b24](https://github.com/edlontech/mnemosyne/commit/09c4b24083a417dd297e4a0b86afec11982f5481))
+
+
+### Code Refactoring
+
+* **maintenance:** remove tag, intent and semantic consolidation ([90675ed](https://github.com/edlontech/mnemosyne/commit/90675ed4dd21d08642814c749004555591b4f6c4))
+
 ## [0.12.0-rc.0](https://github.com/edlontech/mnemosyne/compare/mnemosyne-v0.11.0...mnemosyne-v0.12.0-rc.0) (2026-12-15)
 
 
